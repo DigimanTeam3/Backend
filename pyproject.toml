@@ -1,0 +1,47 @@
+[project]
+name = "digiman-backend"
+version = "0.1.0"
+description = "DigimanTeam3 backend: FastAPI + Supabase (PostgreSQL, Storage, RPC)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "supabase>=2.10",
+    "httpx>=0.27",
+    "pyjwt>=2.9",
+    "python-multipart>=0.0.12",
+    "openai>=1.55",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.7",
+]
+
+# Application, not a library: nothing is built or installed as a package.
+# `app` and `pipelines` are imported from the repository root.
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "pipelines"]
+# The repository's supabase/ directory holds SQL migrations only; `import supabase`
+# is the installed client package.
+known-third-party = ["supabase"]
