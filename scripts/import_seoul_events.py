@@ -12,8 +12,10 @@
 
 import argparse
 import hashlib
+import json
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -135,6 +137,8 @@ def parse_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "organizer": ((row.get("ORG_NAME") or "").strip() or None),
         "official_url": ((row.get("HMPG_ADDR") or row.get("ORG_LINK") or "").strip()[:500] or None),
         "thumbnail_image": ((row.get("MAIN_IMG") or "").strip()[:500] or None),
+        # 원본 전체 보관 (AI 미션 생성 입력용). 앞뒤 공백만 정리
+        "source_data": {k: (v.strip() if isinstance(v, str) else v) for k, v in row.items()},
     }
 
 
@@ -149,10 +153,25 @@ class SeoulApiError(RuntimeError):
     pass
 
 
+def _get_with_retry(url: str, attempts: int = 3) -> httpx.Response:
+    """서울시 서버가 가끔 빈 응답·잘린 JSON을 돌려줘서 몇 번 다시 시도한다."""
+    for attempt in range(1, attempts + 1):
+        try:
+            res = httpx.get(url, timeout=60)
+            res.raise_for_status()
+            if "json" in res.headers.get("content-type", ""):
+                json.loads(res.text)  # 잘린 응답이면 여기서 실패 → 재시도
+            return res
+        except (httpx.HTTPError, json.JSONDecodeError):
+            if attempt == attempts:
+                raise
+            time.sleep(2 * attempt)
+    raise RuntimeError("unreachable")
+
+
 def fetch_page(api_key: str, start: int, end: int) -> tuple[int, list[dict[str, Any]]]:
     url = f"{BASE_URL}/{api_key.strip()}/json/{SERVICE}/{start}/{end}/"
-    res = httpx.get(url, timeout=30)
-    res.raise_for_status()
+    res = _get_with_retry(url)
     # 인증키 오류 등은 json을 요청해도 XML(<RESULT><CODE>INFO-100</CODE>...)로 온다
     if "json" not in res.headers.get("content-type", ""):
         match = re.search(r"<CODE>([^<]+)</CODE>", res.text)

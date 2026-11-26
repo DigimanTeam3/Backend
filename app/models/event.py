@@ -1,6 +1,8 @@
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Boolean, Float, Index, Integer, String, Text, true
+from sqlalchemy import JSON, Boolean, Float, Index, Integer, String, Text, true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import EventCategory, SeoulRegion
@@ -40,3 +42,7 @@ class Event(Base, TimestampMixin):
     organizer: Mapped[str | None] = mapped_column(String(200))
     official_url: Mapped[str | None] = mapped_column(String(500))
     thumbnail_image: Mapped[str | None] = mapped_column(String(500))
+
+    # 외부 API 원본 한 건을 그대로 보관 (출연자·테마·이용시간 등 칼럼에 없는 정보 포함).
+    # API 응답에는 내보내지 않고 AI 미션 생성 등 서버 내부에서만 쓴다. 시드 행사는 NULL.
+    source_data: Mapped[dict[str, Any] | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"))

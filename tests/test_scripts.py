@@ -38,6 +38,18 @@ def test_parse_seoul_row():
     end_kst = data["end_datetime"].astimezone(KST)
     assert (end_kst.day, end_kst.hour, end_kst.minute) == (14, 23, 59)
     assert data["external_id"] == seoul.parse_row(SAMPLE_ROW)["external_id"]
+    # 원본 전체 보관
+    assert data["source_data"]["CODENAME"] == "축제-문화/예술"
+    assert set(data["source_data"]) == set(SAMPLE_ROW)
+
+
+def test_imported_event_keeps_source_data(db):
+    data = seoul.parse_row(SAMPLE_ROW)
+    db.add(Event(**data))
+    db.commit()
+    event = db.query(Event).one()
+    db.expire_all()
+    assert db.get(Event, event.id).source_data["PROGRAM"] == "등불 전시"
 
 
 def test_parse_seoul_row_skips_missing_coords():
