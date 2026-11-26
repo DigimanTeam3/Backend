@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <!-- 임시 뱃지 이미지. 디자인 확정 시 같은 파일명으로 교체 -->
+  <circle cx="60" cy="60" r="56" fill="#3B82F6"/>
+  <circle cx="60" cy="60" r="46" fill="none" stroke="#fff" stroke-width="4"/>
+  <path d="M60 30c-11 0-20 9-20 20 0 15 20 38 20 38s20-23 20-38c0-11-9-20-20-20zm0 27a7 7 0 1 1 0-14 7 7 0 0 1 0 14z" fill="#fff"/>
+</svg>

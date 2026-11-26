@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Team3 API 테스트 페이지</title>
+<style>
+  :root { color-scheme: light dark; --b: #8884; --accent: #2563eb; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 720px; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  section { border: 1px solid var(--b); border-radius: 10px; padding: 12px; margin: 12px 0; }
+  button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--b); cursor: pointer; margin: 2px 0; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  input, select, textarea { font: inherit; font-size: 16px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--b); width: 100%; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row > * { flex: 1 1 120px; }
+  .muted { opacity: .7; font-size: 13px; }
+  .item { border-top: 1px solid var(--b); padding: 8px 0; }
+  .pill { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 99px; border: 1px solid var(--b); margin-right: 4px; }
+  pre { background: #8881; padding: 8px; border-radius: 8px; overflow: auto; max-height: 260px; font-size: 12px; white-space: pre-wrap; }
+  img.badge { width: 40px; height: 40px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<h1>Team3 API 테스트 페이지</h1>
+<p class="muted">개발용 (DEV_PAGE_ENABLED=true일 때만 열림). 실제 화면은 프론트 레포에서 구현합니다.</p>
+
+<section>
+  <h2>1. 로그인</h2>
+  <div class="row">
+    <button class="primary" onclick="demoLogin()">데모 로그인</button>
+    <button onclick="lineLogin()">LINE 로그인</button>
+    <button onclick="logout()">로그아웃</button>
+  </div>
+  <div id="me" class="muted">로그인하지 않음</div>
+</section>
+
+<section>
+  <h2>2. 행사</h2>
+  <div class="row">
+    <input id="q" placeholder="검색어">
+    <select id="sort"><option value="start_asc">시작일순</option><option value="distance">거리순(현재 위치)</option></select>
+    <button onclick="loadEvents()">조회</button>
+  </div>
+  <div id="events"></div>
+</section>
+
+<section>
+  <h2>3. 참여 · 위치 인증</h2>
+  <div id="selected" class="muted">행사를 선택하세요</div>
+  <div class="row">
+    <button class="primary" onclick="verify(true)">현재 GPS로 인증</button>
+    <button onclick="verify(false)">아래 좌표로 인증</button>
+  </div>
+  <div class="row">
+    <input id="lat" placeholder="위도" inputmode="decimal">
+    <input id="lng" placeholder="경도" inputmode="decimal">
+    <input id="acc" placeholder="정확도(m, 선택)" inputmode="decimal">
+  </div>
+  <p class="muted">"행사장 좌표 넣기"를 누르면 선택한 행사의 좌표가 들어갑니다. 실제 위치 인증 확인은 휴대폰 + HTTPS에서.</p>
+  <button onclick="fillVenue()">행사장 좌표 넣기</button>
+</section>
+
+<section>
+  <h2>4. 미션</h2>
+  <div id="missions" class="muted">행사를 선택하세요</div>
+</section>
+
+<section>
+  <h2>5. My Page</h2>
+  <button onclick="loadMyPage()">새로고침</button>
+  <div id="mypage"></div>
+</section>
+
+<section>
+  <h2>응답 로그</h2>
+  <pre id="log"></pre>
+</section>
+
+<script>
+const API = location.origin + '/api';
+const REDIRECT_URI = location.origin + location.pathname;  // LINE 콘솔 callback URL과 같아야 함
+let token = localStorage.getItem('dev_token');
+let selectedEvent = null;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function log(label, data) { $('log').textContent = `[${new Date().toLocaleTimeString()}] ${label}\n` + JSON.stringify(data, null, 2) + '\n\n' + $('log').textContent; }
+
+async function api(path, { method = 'GET', body, form } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(API + path, { method, headers, body: form ?? (body ? JSON.stringify(body) : undefined) });
+  const data = res.status === 204 ? null : await res.json();
+  log(`${method} ${path} → ${res.status}`, data);
+  if (res.status === 401) { setToken(null); }
+  if (!res.ok) throw data;
+  return data;
+}
+
+function setToken(t) { token = t; t ? localStorage.setItem('dev_token', t) : localStorage.removeItem('dev_token'); renderMe(); }
+
+async function renderMe() {
+  if (!token) { $('me').textContent = '로그인하지 않음'; return; }
+  try { const me = await api('/me'); $('me').textContent = `${me.nickname} (${me.provider}, id=${me.id})`; } catch {}
+}
+
+async function demoLogin() { const r = await api('/auth/demo-login', { method: 'POST', body: { language: 'ja' } }); setToken(r.access_token); }
+function logout() { setToken(null); }
+
+async function lineLogin() {
+  try {
+    const r = await api('/auth/line/authorize-url?redirect_uri=' + encodeURIComponent(REDIRECT_URI));
+    sessionStorage.setItem('line_state', r.state);
+    sessionStorage.setItem('line_nonce', r.nonce);
+    location.href = r.url;
+  } catch (e) { alert(e.code + ': ' + e.message); }
+}
+
+async function handleLineCallback() {
+  const params = new URLSearchParams(location.search);
+  if (!params.get('code') && !params.get('error')) return;
+  history.replaceState(null, '', location.pathname);
+  if (params.get('error')) { log('LINE 로그인 취소/실패', Object.fromEntries(params)); return; }
+  if (params.get('state') !== sessionStorage.getItem('line_state')) { alert('state 불일치: 로그인을 다시 시도하세요'); return; }
+  const r = await api('/auth/line', { method: 'POST', body: { code: params.get('code'), redirect_uri: REDIRECT_URI, nonce: sessionStorage.getItem('line_nonce') } });
+  sessionStorage.removeItem('line_state'); sessionStorage.removeItem('line_nonce');
+  setToken(r.access_token);
+}
+
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject({ code: 'GEO_UNSUPPORTED', message: '위치 기능을 지원하지 않는 브라우저' });
+    navigator.geolocation.getCurrentPosition((p) => resolve(p.coords), (e) => reject({ code: 'GEO_' + e.code, message: e.message }), { enableHighAccuracy: true, timeout: 10000 });
+  });
+}
+
+async function loadEvents() {
+  let qs = '?size=50';
+  if ($('q').value) qs += '&q=' + encodeURIComponent($('q').value);
+  if ($('sort').value === 'distance') {
+    try { const c = await getPosition(); qs += `&sort=distance&lat=${c.latitude}&lng=${c.longitude}`; }
+    catch (e) { alert('위치를 가져오지 못했습니다: ' + e.message); return; }
+  }
+  const page = await api('/events' + qs);
+  $('events').innerHTML = page.items.map((e) => `
+    <div class="item">
+      <b>${esc(e.name)}</b> <span class="pill">${e.category}</span><span class="pill">${e.status}</span>${e.is_free ? '<span class="pill">무료</span>' : ''}
+      <div class="muted">${esc(e.venue_name)} · ${e.start_datetime.slice(0, 10)} ~ ${e.end_datetime.slice(0, 10)}${e.distance_m != null ? ' · ' + Math.round(e.distance_m) + 'm' : ''} · 모집글 ${e.recruitment_count}</div>
+      <button onclick="selectEvent(${e.id})">선택</button>
+    </div>`).join('') || '<p class="muted">행사가 없습니다 (python -m scripts.seed)</p>';
+}
+
+async function selectEvent(id) {
+  selectedEvent = await api('/events/' + id);
+  const p = selectedEvent.my_participation;
+  $('selected').innerHTML = `<b>${esc(selectedEvent.name)}</b> · 반경 ${selectedEvent.verification_radius}m · 참여 상태: ${p ? p.status : '없음'}`;
+  loadMissions();
+}
+
+function fillVenue() { if (!selectedEvent) return; $('lat').value = selectedEvent.latitude; $('lng').value = selectedEvent.longitude; $('acc').value = 10; }
+
+async function verify(useGps) {
+  if (!token) return alert('먼저 로그인하세요');
+  if (!selectedEvent) return alert('행사를 선택하세요');
+  let coords;
+  try {
+    coords = useGps ? await getPosition() : { latitude: +$('lat').value, longitude: +$('lng').value, accuracy: $('acc').value ? +$('acc').value : null };
+  } catch (e) { return alert('위치를 가져오지 못했습니다: ' + e.message); }
+  try {
+    const p = await api(`/events/${selectedEvent.id}/participation`, { method: 'POST' });
+    const r = await api(`/participations/${p.id}/verify`, { method: 'POST', body: { latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy } });
+    alert(`인증 성공! 거리 ${r.distance_m}m, 참여 뱃지 발급`);
+  } catch (e) {
+    const d = e.detail || {};
+    alert(`${e.code}: ${e.message}` + (d.distance_m != null ? `\n거리 ${d.distance_m}m / 반경 ${d.radius_m}m` : ''));
+  }
+  selectEvent(selectedEvent.id);
+}
+
+async function loadMissions() {
+  const r = await api(`/events/${selectedEvent.id}/missions`);
+  $('missions').innerHTML = `<div class="muted">필수 ${r.my_completed_required_count}/${r.required_count} · ${r.is_verified ? '인증 완료' : '위치 인증 전 (제출 불가)'}</div>` +
+    r.items.map((m) => `
+      <div class="item">
+        <b>${esc(m.title)}</b> <span class="pill">${m.verification_method}</span>${m.required ? '<span class="pill">필수</span>' : ''}
+        <div class="muted">${esc(m.description)}</div>
+        ${m.my_submission ? `<div>✅ 제출함 ${m.my_submission.image ? `<a href="${esc(m.my_submission.image)}" target="_blank">사진</a>` : esc(m.my_submission.text)}</div>` :
+          m.verification_method === 'photo'
+            ? `<input type="file" accept="image/*" capture="environment" id="file-${m.id}"><button onclick="submitPhoto(${m.id})">사진 제출</button>`
+            : `<textarea id="text-${m.id}" rows="2"></textarea><button onclick="submitText(${m.id})">텍스트 제출</button>`}
+      </div>`).join('');
+}
+
+async function afterSubmit(r) {
+  if (r.experience_card) alert('🎉 모든 필수 미션 완료! 완료 뱃지와 Experience Card가 발급됐습니다.');
+  loadMissions();
+}
+
+async function submitPhoto(id) {
+  const f = $('file-' + id).files[0];
+  if (!f) return alert('사진을 선택하세요');
+  const form = new FormData(); form.append('file', f);
+  try {
+    const up = await api('/uploads/images', { method: 'POST', form });
+    afterSubmit(await api(`/missions/${id}/submissions`, { method: 'POST', body: { image: up.url } }));
+  } catch (e) { alert(`${e.code}: ${e.message}`); }
+}
+
+async function submitText(id) {
+  try { afterSubmit(await api(`/missions/${id}/submissions`, { method: 'POST', body: { text: $('text-' + id).value } })); }
+  catch (e) { alert(`${e.code}: ${e.message}`); }
+}
+
+async function loadMyPage() {
+  if (!token) return alert('먼저 로그인하세요');
+  const [s, badges, cards] = await Promise.all([api('/me/summary'), api('/me/badges'), api('/me/experience-cards')]);
+  $('mypage').innerHTML = `
+    <div class="muted">참여 ${s.participated_event_count} · 인증 ${s.verified_event_count} · 참여뱃지 ${s.participation_badge_count} · 완료뱃지 ${s.complete_badge_count} · 카드 ${s.experience_card_count}</div>
+    <div>${badges.items.map((b) => `<img class="badge" src="${esc(b.badge_image)}" title="${esc(b.event.name)} (${b.badge_type})">`).join('')}</div>
+    ${cards.items.map((c) => `<div class="item"><b>🃏 ${esc(c.event.name)}</b><div class="muted">${c.event_date} · ${esc(c.venue)}</div>${c.user_image ? `<img src="${esc(c.user_image)}" style="max-width:160px;border-radius:8px">` : ''}</div>`).join('')}`;
+}
+
+handleLineCallback().then(renderMe).then(loadEvents);
+</script>
+</body>
+</html>
