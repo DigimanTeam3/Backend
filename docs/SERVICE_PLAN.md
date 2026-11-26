@@ -1022,8 +1022,7 @@ AI는 등록된 행사 데이터를 기반으로 답변하도록 하여 **존재
 | Event | 행사 및 활동 정보 | 행사명, 일정, 장소, 카테고리, 위치 좌표 |
 | Recruitment Post | 행사별 동행 모집 | 행사 ID, 작성자, 제목, 내용, 이미지 |
 | Comment | 모집글 내 소통 | 작성자, 모집글 ID, 내용, 작성일 |
-| Participation | 행사 참여 기록 | 사용자 ID, 행사 ID, 참여 상태 |
-| Verification | 참여 인증 기록 | 인증 방식, 인증 시각, 인증 상태 |
+| Participation | 행사 참여 및 인증 기록 | 사용자 ID, 행사 ID, 참여·인증 상태, 인증 방식, 인증 시각 |
 | Mission | 행사별 미션 | 행사 ID, 미션 내용, 인증 방식 |
 | Mission Submission | 미션 수행 결과 | 사용자, 미션, 제출 내용, 검증 상태 |
 | Badge | 참여 및 미션 완료 보상 | 뱃지 종류, 획득 조건, 획득일 |
@@ -1041,8 +1040,7 @@ User
  ├── Recruitment Post
  │     └── Comment
  │
- ├── Participation
- │     └── Verification
+ ├── Participation (위치 인증 결과 포함)
  │
  ├── Mission Submission
  │     └── Mission
@@ -1091,11 +1089,15 @@ Event
 - latitude
 - longitude
 - verification_radius
+- is_free (무료 여부)
+- fee_text (참가 비용 안내)
 - participation_information
 - organizer
 - official_url
 - thumbnail_image
-- status
+- status (시작·종료 일시로 계산: upcoming / ongoing / ended)
+
+`region`은 핵심 타겟(서울 거주자)에 맞춰 서울 25개 자치구 단위로 관리한다.
 
 ### 위치 인증 관련 데이터
 
@@ -1121,9 +1123,12 @@ Event
 - participation_id
 - user_id
 - event_id
-- status
+- status (joined: 참여 기록 / verified: 위치 인증 완료)
+- verification_method (MVP: gps)
 - verified_at
-- verification_status
+- created_at
+
+별도의 Verification 테이블 없이 인증 결과를 Participation에 함께 저장한다.
 
 MVP에서는 **GPS 기반 위치 인증**을 기본 방식으로 사용한다.
 
@@ -1643,7 +1648,12 @@ AWS EC2 Storage
 
 ### OAuth 기반 라인 로그인
 
-일본인의 주요 사용 SNS인 라인을 이용해 로그인 할 수 있도록 한다
+일본인의 주요 사용 SNS인 라인을 이용해 로그인 할 수 있도록 한다.
+
+- LINE Login(OAuth 2.1 / OpenID Connect)으로 사용자를 확인한 뒤 서비스 JWT를 발급한다.
+- 인가 코드 교환과 Channel Secret 사용은 서버에서만 한다.
+- 심사위원 등 LINE 계정이 없는 사용자를 위해 데모(게스트) 로그인을 함께 제공한다.
+
 ---
 
 ## 8.10 API 구성
@@ -1674,6 +1684,8 @@ FastAPI를 통해 다음과 같은 REST API를 구현한다.
 | GET | `/me/badges` | 사용자 뱃지 조회 |
 | GET | `/me/experience-cards` | Experience Card 조회 |
 | GET | `/me` | 사용자 정보 조회 |
+
+인증(LINE·데모 로그인), 수정·삭제, 지도, 이미지 업로드 등 추가 API와 요청/응답 형식은 [API_SPEC.md](API_SPEC.md)에 정리한다.
 
 ---
 
@@ -1737,14 +1749,10 @@ ADR(Architecture Decision Record)은 프로젝트에서 주요 기술 및 아키
 
 | 담당 | 주요 역할 |
 | --- | --- |
-| **Frontend 1 — UI/UX & Core Frontend
-** | 전체 UI/UX 방향, Figma 화면 설계, 공통 컴포넌트, 이벤트 목록/상세, Badge·Experience Card·My Page 구현 |
-| **Frontend 2 — Feature Frontend
-** | 지도, 동행 모집, 참여 인증, 미션 기능 및 API 연동 |
-| **Backend 1 — FastAPI/API
-** | FastAPI 서버 구조, JWT 인증, User/Event/Recruitment/Participation API 및 위치 인증 |
-| **Backend 2 — DB/API/Deployment
-** | PostgreSQL, SQLAlchemy/Alembic, Mission/Badge/Experience Card API 및 AWS EC2 배포 |
+| **Frontend 1 — UI/UX & Core Frontend** | 전체 UI/UX 방향, Figma 화면 설계, 공통 컴포넌트, 이벤트 목록/상세, Badge·Experience Card·My Page 구현 |
+| **Frontend 2 — Feature Frontend** | 지도, 동행 모집, 참여 인증, 미션 기능 및 API 연동 |
+| **Backend 1 — FastAPI/API** | FastAPI 서버 구조, JWT 인증, User/Event/Recruitment/Participation API 및 위치 인증 |
+| **Backend 2 — DB/API/Deployment** | PostgreSQL, SQLAlchemy/Alembic, Mission/Badge/Experience Card API 및 AWS EC2 배포 |
 
 ## 11.2 역할별 협업 방식
 
@@ -1825,7 +1833,7 @@ ADR(Architecture Decision Record)은 프로젝트에서 주요 기술 및 아키
 | 인증 | 위치 인증 | 행사장 위치 기반 참여 인증 |
 | 보상 | 참여 뱃지 | 위치 인증 완료 시 발급 |
 | 미션 | 행사 미션 | 행사별 미션 조회 |
-| 미션 | 미션 제출 | 사진/위치/텍스트 기반 제출 |
+| 미션 | 미션 제출 | 사진/텍스트 기반 제출 |
 | 보상 | 완료 뱃지 | 필수 미션 완료 시 발급 |
 | 기록 | Experience Card | 행사 참여 및 미션 완료 기록 생성 |
 | 마이페이지 | 활동 조회 | 뱃지 및 Experience Card 조회 |
