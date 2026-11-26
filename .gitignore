@@ -1,0 +1,48 @@
+# --- Python / uv / FastAPI ---
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+.python-version
+
+# --- Secrets & Local Environment (INV-2: NEVER COMMIT) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- OS / Editor / Temp ---
+.DS_Store
+._*
+*.swp
+*.swo
+.vscode/
+.idea/
+tmp/
+logs/
+
+# --- Local SDD, Multi-Agent & Orchestration Docs (DO NOT UPLOAD TO GITHUB) ---
+AGENTS.md
+CLAUDE.md
+MEMORY.md
+SDD_INDEX.md
+docs/ARCHITECTURE.md
+docs/DESIGN.md
+docs/REQUIREMENTS.md
+docs/SPEC.md
+docs/TASKS.md
+docs/SDD_*.md
+docs/domains
+.claude
+.codex
+.local
+scripts/wt.sh
