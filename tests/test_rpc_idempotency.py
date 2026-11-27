@@ -2778,7 +2778,7 @@ class _FakeOpenAI:
     def transcriptions(self) -> list[bytes]:
         return [body for path, body in self.calls if path.endswith("/audio/transcriptions")]
 
-    def respond(self, request: httpx.Request, body: bytes) -> httpx.Response:
+    def respond(self, request: Any, body: bytes, http_mod: Any = httpx) -> Any:
         if request.url.host != "api.openai.com":
             self.refused.append(request.url.host)
             raise httpx.ConnectError("network access is blocked in this test", request=request)
@@ -2786,11 +2786,11 @@ class _FakeOpenAI:
         self.calls.append((path, body))
         if path.endswith("/audio/transcriptions"):
             if re.search(rb'name="response_format"\r\n\r\ntext\r\n', body):
-                return httpx.Response(200, text=_TRANSCRIPT, request=request)
-            return httpx.Response(200, json={"text": _TRANSCRIPT}, request=request)
+                return http_mod.Response(200, text=_TRANSCRIPT, request=request)
+            return http_mod.Response(200, json={"text": _TRANSCRIPT}, request=request)
         if self.chat_mode == "timeout":
-            raise httpx.ReadTimeout("simulated OpenAI timeout", request=request)
-        return httpx.Response(
+            raise http_mod.ReadTimeout("simulated OpenAI timeout", request=request)
+        return http_mod.Response(
             400,
             json={"error": {"message": "simulated failure", "type": "invalid_request_error"}},
             request=request,
@@ -2818,6 +2818,20 @@ def fake_openai(monkeypatch: pytest.MonkeyPatch) -> _FakeOpenAI:
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _sync_send)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _async_send)
+    try:
+        import httpx2  # type: ignore[import-not-found]
+    except ImportError:
+        httpx2 = None
+    if httpx2 is not None:
+
+        def _sync_send_v2(_transport: Any, request: Any) -> Any:
+            return fake.respond(request, request.read(), httpx2)
+
+        async def _async_send_v2(_transport: Any, request: Any) -> Any:
+            return fake.respond(request, await request.aread(), httpx2)
+
+        monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _sync_send_v2)
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _async_send_v2)
     monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
     return fake
 
