@@ -9,8 +9,27 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from app.core.config import get_settings
 from app.core.time import as_utc, parse_datetime, to_kst_iso
 from app.schemas.base import CamelModel
+
+
+def badge_image_url(value: str | None) -> str | None:
+    """A stored badge image path as the client can load it.
+
+    The reward RPCs store `/static/badges/<file>.svg`, but the frontend host proxies only the
+    API prefix, and the app serves the same files under `<api_prefix>/static/`. So a
+    root-relative path gets the prefix. Null, an absolute `http(s)` or protocol-relative URL,
+    and a path already under the prefix pass through unchanged, as does every value when the
+    prefix is empty.
+    """
+    # Only a root-relative path is rewritten: `https://...` does not start with `/`.
+    if not value or not value.startswith("/") or value.startswith("//"):
+        return value
+    prefix = get_settings().api_prefix
+    if not prefix or value == prefix or value.startswith(f"{prefix}/"):
+        return value
+    return f"{prefix}{value}"
 
 
 class Badge(CamelModel):
@@ -30,8 +49,8 @@ class Badge(CamelModel):
             badge_type=row["badge_type"],
             badge_name=row["badge_name"],
             badge_name_ja=row["badge_name_ja"],
-            # Passed through unchanged (R7): the RPCs store `/static/badges/...`.
-            badge_image=row.get("badge_image"),
+            # Stored as `/static/badges/...` (no migration); served under the API prefix.
+            badge_image=badge_image_url(row.get("badge_image")),
             acquired_at=to_kst_iso(row["acquired_at"]),
         )
 

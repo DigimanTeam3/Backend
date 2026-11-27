@@ -41,6 +41,7 @@ from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.core.time import to_kst_iso
 from app.db.supabase import get_supabase
+from app.schemas.reward import Badge
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "supabase" / "migrations"
@@ -1056,6 +1057,13 @@ def assert_kst(value: Any) -> None:
     assert isinstance(value, str) and KST_RE.match(value), f"not a KST timestamp: {value!r}"
 
 
+def wire_badge_image(stored: str | None) -> str | None:
+    """The badge image the API returns: a root-relative path not yet under `/api` gains it."""
+    if stored and stored.startswith("/") and not stored.startswith(("//", "/api/")):
+        return f"/api{stored}"
+    return stored
+
+
 def badge_json(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -1063,7 +1071,7 @@ def badge_json(row: dict[str, Any]) -> dict[str, Any]:
         "badgeType": row["badge_type"],
         "badgeName": row["badge_name"],
         "badgeNameJa": row["badge_name_ja"],
-        "badgeImage": row["badge_image"],
+        "badgeImage": wire_badge_image(row["badge_image"]),
         "acquiredAt": to_kst_iso(row["acquired_at"]),
     }
 
@@ -1317,6 +1325,8 @@ def _settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-secret-not-real-0123456789abcdef")
+    # Pinned so the expected `/api/static/...` badge paths do not depend on a local `.env`.
+    monkeypatch.setenv("API_PREFIX", "/api")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -2122,7 +2132,7 @@ def test_korec_shinchon_demo_verify_success_test25(
             "badgeType": "participation",
             "badgeName": "참여 뱃지",
             "badgeNameJa": "参加バッジ",
-            "badgeImage": "/static/badges/badge-participation.svg",
+            "badgeImage": "/api/static/badges/badge-participation.svg",
             "acquiredAt": to_kst_iso(badge["acquired_at"]),
         },
     }
@@ -3005,7 +3015,7 @@ def test_submission_two_of_two_required_unlocks_badge_and_card(
         "badgeType": "complete",
         "badgeName": "완전 정복 뱃지",
         "badgeNameJa": "完全制覇バッジ",
-        "badgeImage": "/static/badges/badge-complete.svg",
+        "badgeImage": "/api/static/badges/badge-complete.svg",
         "acquiredAt": to_kst_iso(complete["acquired_at"]),
     }
     assert set(body["experienceCard"]) == CARD_KEYS
@@ -3834,6 +3844,55 @@ def test_me_badges_list_and_type_filter(api: TestClient, fake: FakeSupabase, wor
     assert comp == {"items": [badge_json(b2)], "page": 1, "size": 20, "total": 1}
     bad = api.get("/api/me/badges?type=gold", headers=auth(USER_ME))
     assert_error(bad, 400, "VALIDATION_ERROR", field="type")
+
+
+def _badge_row(image: str | None) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "event_id": 1,
+        "badge_type": "participation",
+        "badge_name": "참여 뱃지",
+        "badge_name_ja": "参加バッジ",
+        "badge_image": image,
+        "acquired_at": "2026-11-27T01:00:00+00:00",
+    }
+
+
+@pytest.mark.parametrize(
+    ("stored", "wire"),
+    [
+        ("/static/badges/badge-participation.svg", "/api/static/badges/badge-participation.svg"),
+        ("/static/badges/badge-complete.svg", "/api/static/badges/badge-complete.svg"),
+        # Already under the API prefix: not prefixed twice.
+        ("/api/static/badges/badge-complete.svg", "/api/static/badges/badge-complete.svg"),
+        # Absolute URLs and null pass through as they are.
+        ("https://cdn.example.com/badges/b.svg", "https://cdn.example.com/badges/b.svg"),
+        ("http://cdn.example.com/badges/b.svg", "http://cdn.example.com/badges/b.svg"),
+        ("//cdn.example.com/badges/b.svg", "//cdn.example.com/badges/b.svg"),
+        (None, None),
+    ],
+)
+def test_badge_image_is_returned_under_the_api_prefix(stored: str | None, wire: str | None) -> None:
+    badge = Badge.from_row(_badge_row(stored))
+    assert badge.model_dump(by_alias=True)["badgeImage"] == wire
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected_prefix"),
+    [("/v9", "/v9"), ("v9/", "/v9"), ("", "")],
+    ids=["custom", "unnormalized", "empty"],
+)
+def test_badge_image_prefix_comes_from_settings(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, expected_prefix: str
+) -> None:
+    # The autouse `_settings` fixture clears the settings cache again after the test.
+    monkeypatch.setenv("API_PREFIX", prefix)
+    get_settings.cache_clear()
+    stored = "/static/badges/badge-participation.svg"
+    assert Badge.from_row(_badge_row(stored)).badge_image == expected_prefix + stored
+    # Already under the prefix: unchanged. With an empty prefix the app serves `/static`.
+    prefixed = expected_prefix + stored
+    assert Badge.from_row(_badge_row(prefixed)).badge_image == prefixed
 
 
 def _card(fake: FakeSupabase, user: int, event: dict[str, Any], created: str, **extra: Any):

@@ -39,6 +39,7 @@ from app.core.time import KST, utcnow
 from app.db.supabase import get_supabase
 from app.main import create_app
 from app.schemas.base import ApiErrorBody
+from app.schemas.reward import Badge
 from app.services import line_auth
 from app.services.events import SORTS
 from app.services.storage import MAX_IMAGE_BYTES
@@ -724,6 +725,29 @@ def test_badge_image_stored_by_rpc_is_served(d6_client: TestClient, badge_path: 
     """`badges.badge_image` comes from the RPC SQL; the file must exist under both mounts."""
     statuses = [d6_client.get(prefix + badge_path).status_code for prefix in ("", PREFIX)]
     assert statuses == [200, 200]
+
+
+@pytest.mark.parametrize("badge_path", _badge_paths_in_migrations() or ["<none found>"])
+def test_badge_image_returned_by_api_loads_through_the_api_proxy(
+    d6_client: TestClient, badge_path: str
+) -> None:
+    """The frontend host proxies only `/api/*`, so the serialized badgeImage must live there."""
+    row = {
+        "id": 1,
+        "event_id": 1,
+        "badge_type": "participation",
+        "badge_name": "b",
+        "badge_name_ja": "b",
+        "badge_image": badge_path,
+        "acquired_at": "2026-11-27T01:00:00+00:00",
+    }
+    wire = Badge.from_row(row).model_dump(by_alias=True)["badgeImage"]
+    assert wire == f"{PREFIX}{badge_path}"
+    response = d6_client.get(wire)
+    assert (response.status_code, response.headers["content-type"].split(";")[0]) == (
+        200,
+        "image/svg+xml",
+    )
 
 
 @pytest.mark.parametrize(
