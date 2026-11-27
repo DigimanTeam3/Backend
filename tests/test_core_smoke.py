@@ -4,6 +4,7 @@ No network and no database: Supabase is replaced by a small in-memory fake that
 enforces the partial unique index `events (source, external_id)`.
 """
 
+import json
 import re
 import sys
 import tomllib
@@ -569,3 +570,39 @@ def test_no_forbidden_stack_in_dependencies() -> None:
     deps = tomllib.loads(raw)["project"]["dependencies"]
     assert any(dep.startswith("supabase") for dep in deps)
     assert any(dep.startswith("fastapi") for dep in deps)
+
+
+# --------------------------------------------------------------------------
+# Container start command: uvicorn trusts the hosting proxy (per-client rate limits)
+# --------------------------------------------------------------------------
+
+
+def _container_command() -> str:
+    """The `sh -c` script of the Dockerfile's exec-form CMD."""
+    dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
+    lines = [line for line in dockerfile.splitlines() if line.startswith("CMD ")]
+    assert len(lines) == 1, "expected exactly one CMD line"
+    argv = json.loads(lines[0][len("CMD ") :])
+    assert argv[:2] == ["sh", "-c"] and len(argv) == 3, argv
+    return argv[2]
+
+
+def test_container_starts_uvicorn_trusting_the_platform_proxy() -> None:
+    script = _container_command()
+    assert script.startswith("exec uvicorn app.main:app ")
+    # Without these, every user behind the platform proxy shares one rate-limit bucket.
+    assert " --proxy-headers" in script
+    # From the variable, `*` by default, quoted so that `sh` cannot glob it.
+    assert ' --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-*}"' in script
+
+
+def test_container_uvicorn_flags_are_understood_by_the_installed_uvicorn() -> None:
+    from uvicorn.main import main as uvicorn_cli
+
+    script = _container_command().replace("${PORT:-8000}", "8000")
+    script = script.replace('"${FORWARDED_ALLOW_IPS:-*}"', "*")
+    args = script.split()[2:]  # drop `exec uvicorn`
+    context = uvicorn_cli.make_context("uvicorn", args)
+    assert context.params["app"] == "app.main:app"
+    assert context.params["proxy_headers"] is True
+    assert context.params["forwarded_allow_ips"] == "*"

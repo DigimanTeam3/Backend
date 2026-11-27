@@ -9,8 +9,12 @@ read or validated, and they parse the body themselves:
 - `/concierge/messages` validates its JSON after the limiter, reusing the app's
   `400 VALIDATION_ERROR` handler.
 
-The client ip is `request.client.host`; `X-Forwarded-For` is never read (it is set by
-the client and spoofable; trusting a proxy is uvicorn's job).
+The rate-limit key is `request.client.host`. This code never reads `X-Forwarded-For`;
+uvicorn does, for trusted forwarders only, and puts the forwarded address in
+`request.client`. The container starts uvicorn with `--proxy-headers` and trusts the
+platform proxy (`FORWARDED_ALLOW_IPS`, default `*`, see `Dockerfile`), so each user
+behind the hosting proxy gets their own bucket. With `*` uvicorn uses the leftmost
+entry, which a client can pre-fill; narrowing the variable to the proxy range closes that.
 """
 
 from collections.abc import AsyncGenerator

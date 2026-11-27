@@ -1263,6 +1263,84 @@ def test_rate_limit_window_slides(
 
 
 # --------------------------------------------------------------------------
+# Rate limits behind the hosting proxy (the container runs uvicorn with --proxy-headers
+# and FORWARDED_ALLOW_IPS defaulting to `*`; see the Dockerfile)
+# --------------------------------------------------------------------------
+
+_PLATFORM_PROXY = ("10.1.2.3", 443)  # every request reaches the app from the platform proxy
+
+
+def _transcribe_as(client: TestClient, forwarded_for: str) -> Any:
+    return client.post(
+        "/api/concierge/transcribe",
+        files={"audio": ("a.webm", SMALL_AUDIO, "audio/webm")},
+        headers={"X-Forwarded-For": forwarded_for},
+    )
+
+
+def test_rate_limit_is_per_forwarded_client_behind_the_trusted_proxy(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
+) -> None:
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    # As the container runs it: proxy headers on, forwarders trusted from FORWARDED_ALLOW_IPS=*.
+    proxied = ProxyHeadersMiddleware(app, trusted_hosts="*")
+    with _Client(proxied, client=_PLATFORM_PROXY) as via_proxy:
+        for _ in range(_svc().RATE_LIMIT_MAX_REQUESTS):
+            assert _transcribe_as(via_proxy, "198.51.100.1").status_code == 200
+        _assert_rate_limited(_transcribe_as(via_proxy, "198.51.100.1"))
+        # A second user behind the same proxy has their own bucket ...
+        for _ in range(_svc().RATE_LIMIT_MAX_REQUESTS):
+            assert _transcribe_as(via_proxy, "198.51.100.2").status_code == 200
+        # ... and their 11th call is limited too; the first user is still limited.
+        _assert_rate_limited(_transcribe_as(via_proxy, "198.51.100.2"))
+        _assert_rate_limited(_transcribe_as(via_proxy, "198.51.100.1"))
+
+
+def test_untrusted_proxy_puts_every_forwarded_client_in_one_bucket(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
+) -> None:
+    """uvicorn's default (trust 127.0.0.1 only): the gap the container command closes."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    proxied = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
+    with _Client(proxied, client=_PLATFORM_PROXY) as via_proxy:
+        for index in range(_svc().RATE_LIMIT_MAX_REQUESTS):
+            assert _transcribe_as(via_proxy, f"198.51.100.{index + 1}").status_code == 200
+        _assert_rate_limited(_transcribe_as(via_proxy, "198.51.100.200"))
+
+
+def test_forwarded_client_choice_with_star_and_with_the_proxy_range(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
+) -> None:
+    """A platform that appends to X-Forwarded-For sends `<client-supplied>, <real client>`.
+
+    With `*` (the container default) uvicorn keys on the leftmost entry, which the client
+    chose; with FORWARDED_ALLOW_IPS narrowed to the proxy it keys on the appended address.
+    """
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    limit = _svc().RATE_LIMIT_MAX_REQUESTS
+
+    narrowed = ProxyHeadersMiddleware(app, trusted_hosts=_PLATFORM_PROXY[0])
+    with _Client(narrowed, client=_PLATFORM_PROXY) as via_proxy:
+        for index in range(limit):
+            spoofed = f"203.0.113.{index + 1}, 198.51.100.7"
+            assert _transcribe_as(via_proxy, spoofed).status_code == 200
+        _assert_rate_limited(_transcribe_as(via_proxy, "203.0.113.250, 198.51.100.7"))
+
+    _svc().reset_rate_limits()
+    star = ProxyHeadersMiddleware(app, trusted_hosts="*")
+    with _Client(star, client=_PLATFORM_PROXY) as via_proxy:
+        for index in range(limit + 1):
+            spoofed = f"203.0.113.{index + 1}, 198.51.100.7"
+            assert _transcribe_as(via_proxy, spoofed).status_code == 200
+
+
+# --------------------------------------------------------------------------
 # POST /api/concierge/messages — LLM path
 # --------------------------------------------------------------------------
 

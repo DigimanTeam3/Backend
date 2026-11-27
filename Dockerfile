@@ -35,4 +35,13 @@ USER appuser
 EXPOSE 8000
 
 # The platform injects PORT; 8000 is the local default.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Behind the hosting platform every request arrives from its proxy, so uvicorn takes the
+# client address from X-Forwarded-For (--proxy-headers) for the forwarders listed in
+# FORWARDED_ALLOW_IPS; the per-client rate limits depend on it. The default `*` trusts any
+# forwarder, which is acceptable only because the container is reachable solely through
+# the platform's proxy. Limit of `*`: uvicorn then takes the leftmost X-Forwarded-For
+# entry, which a client can pre-fill when the platform appends to the header, so a
+# determined client can pick its own bucket. A deployment that knows its proxy range
+# sets FORWARDED_ALLOW_IPS to it; uvicorn then takes the address the platform appended.
+# The expansion is quoted so that `sh` never globs the `*`.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-*}\""]
