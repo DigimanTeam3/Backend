@@ -1,0 +1,216 @@
+"""Reward and My Page schemas: badges, experience cards, profile, summary and `/me` lists.
+
+This is the only module that defines `Badge` and `ExperienceCard`; the participation and
+mission schemas import them from here. Timestamps go out as KST ISO-8601 strings.
+"""
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import Field
+
+from app.core.time import as_utc, parse_datetime, to_kst_iso
+from app.schemas.base import CamelModel
+
+
+class Badge(CamelModel):
+    id: int
+    event_id: int
+    badge_type: Literal["participation", "complete"]
+    badge_name: str
+    badge_name_ja: str
+    badge_image: str | None
+    acquired_at: str
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> "Badge":
+        return cls(
+            id=row["id"],
+            event_id=row["event_id"],
+            badge_type=row["badge_type"],
+            badge_name=row["badge_name"],
+            badge_name_ja=row["badge_name_ja"],
+            # Passed through unchanged (R7): the RPCs store `/static/badges/...`.
+            badge_image=row.get("badge_image"),
+            acquired_at=to_kst_iso(row["acquired_at"]),
+        )
+
+
+class EventBrief(CamelModel):
+    """Event summary embedded in `/me` list items (local stand-in for D2's `EventSummary`)."""
+
+    id: int
+    title: str
+    title_ja: str | None
+    venue_name: str
+    venue_name_ja: str | None
+    image_url: str | None
+    start_date: str
+    end_date: str
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> "EventBrief":
+        return cls(
+            id=row["id"],
+            title=row["title"],
+            title_ja=row.get("title_ja"),
+            venue_name=row["venue_name"],
+            venue_name_ja=row.get("venue_name_ja"),
+            image_url=row.get("image_url"),
+            start_date=to_kst_iso(row["start_date"]),
+            end_date=to_kst_iso(row["end_date"]),
+        )
+
+
+class ExperienceCard(CamelModel):
+    id: int
+    event_id: int
+    event_title: str | None = None
+    event_title_ja: str | None = None
+    event_image: str | None
+    user_image: str | None
+    event_date: str | None
+    venue: str
+    venue_ja: str | None
+    memo: str
+    participation_badge: Badge | None = None
+    complete_badge: Badge | None = None
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(
+        cls,
+        row: dict[str, Any],
+        *,
+        participation_badge: Badge | None = None,
+        complete_badge: Badge | None = None,
+        event_title: str | None = None,
+        event_title_ja: str | None = None,
+    ) -> "ExperienceCard":
+        return cls(
+            id=row["id"],
+            event_id=row["event_id"],
+            event_title=event_title,
+            event_title_ja=event_title_ja,
+            event_image=row.get("event_image"),
+            user_image=row.get("user_image"),
+            event_date=to_kst_iso(row.get("event_date")),
+            venue=row["venue"],
+            venue_ja=row.get("venue_ja"),
+            memo=row["memo"],
+            participation_badge=participation_badge,
+            complete_badge=complete_badge,
+            created_at=to_kst_iso(row["created_at"]),
+            updated_at=to_kst_iso(row["updated_at"]),
+        )
+
+
+class ExperienceCardUpdate(CamelModel):
+    """PATCH body. An explicit `memo: null` is rejected by the service (column is NOT NULL)."""
+
+    memo: str | None = Field(None, max_length=500)
+    user_image: str | None = None
+
+
+class UserProfile(CamelModel):
+    id: int
+    display_name: str
+    picture_url: str | None
+    bio: str
+    language: str
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> "UserProfile":
+        return cls(
+            id=row["id"],
+            display_name=row["display_name"],
+            picture_url=row.get("picture_url"),
+            bio=row["bio"],
+            language=row["language"],
+        )
+
+
+class UserProfileUpdate(CamelModel):
+    """PATCH body. Explicit nulls on NOT NULL columns are rejected by the service."""
+
+    display_name: str | None = Field(None, min_length=1, max_length=50)
+    bio: str | None = Field(None, max_length=300)
+    picture_url: str | None = None
+    language: Literal["ja", "ko"] | None = None
+
+
+class MySummary(CamelModel):
+    participated_count: int
+    verified_count: int
+    badge_count: int
+    card_count: int
+    companion_count: int
+
+
+class MyParticipationItem(CamelModel):
+    id: int
+    event_id: int
+    status: Literal["joined", "verified", "completed"]
+    verified_at: str | None
+    created_at: str
+    event: EventBrief
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any], event: EventBrief) -> "MyParticipationItem":
+        return cls(
+            id=row["id"],
+            event_id=row["event_id"],
+            status=row["status"],
+            verified_at=to_kst_iso(row.get("verified_at")),
+            created_at=to_kst_iso(row["created_at"]),
+            event=event,
+        )
+
+
+class MyCompanionItem(CamelModel):
+    id: int  # companion post id
+    event_id: int
+    intro: str
+    meet_at: str
+    capacity: int
+    member_count: int
+    status: Literal["OPEN", "FULL", "CLOSED"]
+    seat: str
+    is_author: bool
+    event: EventBrief
+
+    @classmethod
+    def from_row(
+        cls,
+        post_row: dict[str, Any],
+        *,
+        member_count: int,
+        seat: str,
+        user_id: int,
+        now: datetime,
+        event: EventBrief,
+    ) -> "MyCompanionItem":
+        meet_at = post_row["meet_at"]
+        meet_dt = parse_datetime(meet_at) if isinstance(meet_at, str) else meet_at
+        capacity = post_row["capacity"]
+        # Same rule as D5 (SPEC S:150): a past meeting time closes the post before
+        # the seat count is looked at. `now` is passed in so the schema reads no clock.
+        if as_utc(meet_dt) <= as_utc(now):
+            status = "CLOSED"
+        elif member_count >= capacity:
+            status = "FULL"
+        else:
+            status = "OPEN"
+        return cls(
+            id=post_row["id"],
+            event_id=post_row["event_id"],
+            intro=post_row["intro"],
+            meet_at=to_kst_iso(meet_dt),
+            capacity=capacity,
+            member_count=member_count,
+            status=status,
+            seat=seat,
+            is_author=post_row["author_id"] == user_id,
+            event=event,
+        )
