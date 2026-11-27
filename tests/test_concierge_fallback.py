@@ -21,9 +21,12 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
+import random
 import re
 import socket
+import struct
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -2162,3 +2165,1055 @@ def test_get_another_users_notification_is_forbidden(client: TestClient) -> None
 def test_get_unknown_notification_is_404(client: TestClient, notification_id: str) -> None:
     response = client.get(f"/api/notifications/{notification_id}", headers=_bearer(USER_A))
     _assert_error(response, 404, "NOTIFICATION_NOT_FOUND")
+
+
+# --------------------------------------------------------------------------
+# Audio duration (INV-8 / SPEC 6.1: at most 15 s, read from the container in memory)
+#
+# Every sample container below is built from bytes by the small writers in this section.
+# --------------------------------------------------------------------------
+
+
+def _duration(data: bytes) -> float | None:
+    return _svc().audio_duration_seconds(data)
+
+
+# -- WAV ----------------------------------------------------------------
+
+
+def _wav(
+    seconds: float = 5.0,
+    *,
+    byte_rate: int = 16000,
+    sample_rate: int = 8000,
+    declared: int | None = None,
+    present: int | None = None,
+) -> bytes:
+    """RIFF/WAVE. `declared` overrides the data chunk size field; `present` the real bytes."""
+    present_bytes = round(seconds * byte_rate) if present is None else present
+    size = present_bytes if declared is None else declared
+    fmt = struct.pack("<HHIIHH", 1, 1, sample_rate, byte_rate, 2, 16)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt
+    body += b"data" + struct.pack("<I", size) + bytes(present_bytes)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+# -- ISO BMFF (MP4 / M4A) -------------------------------------------------
+
+
+def _box(kind: bytes, payload: bytes = b"", mode: str = "normal") -> bytes:
+    if mode == "large":
+        return struct.pack(">I", 1) + kind + struct.pack(">Q", 16 + len(payload)) + payload
+    if mode == "zero":
+        return struct.pack(">I", 0) + kind + payload
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+
+def _mvhd(duration: int, timescale: int = 1000, version: int = 0) -> bytes:
+    if version == 1:
+        head = struct.pack(">B3xQQIQ", 1, 0, 0, timescale, duration)
+    else:
+        head = struct.pack(">B3xIIII", 0, 0, 0, timescale, duration)
+    return _box(b"mvhd", head + bytes(80))
+
+
+def _tkhd(track_id: int = 1) -> bytes:
+    return _box(b"tkhd", struct.pack(">B3xIIII", 0, 0, 0, track_id, 0) + bytes(64))
+
+
+def _mdhd(timescale: int) -> bytes:
+    return _box(b"mdhd", struct.pack(">B3xIIIIHH", 0, 0, 0, timescale, 0, 0x55C4, 0))
+
+
+def _trak(track_id: int, timescale: int) -> bytes:
+    return _box(b"trak", _tkhd(track_id) + _box(b"mdia", _mdhd(timescale)))
+
+
+def _trex(track_id: int = 1, default_duration: int = 0) -> bytes:
+    return _box(b"trex", struct.pack(">B3xIIIII", 0, track_id, 1, default_duration, 0, 0))
+
+
+def _mehd(fragment_duration: int, version: int = 0) -> bytes:
+    if version == 1:
+        return _box(b"mehd", struct.pack(">B3xQ", 1, fragment_duration))
+    return _box(b"mehd", struct.pack(">B3xI", 0, fragment_duration))
+
+
+def _tfhd(track_id: int = 1, default_duration: int | None = None) -> bytes:
+    flags = 0x020000  # default-base-is-moof
+    extra = b""
+    if default_duration is not None:
+        flags |= 0x08
+        extra = struct.pack(">I", default_duration)
+    return _box(b"tfhd", struct.pack(">I", flags) + struct.pack(">I", track_id) + extra)
+
+
+def _trun(count: int, sample_durations: list[int] | None = None) -> bytes:
+    """`count` samples; when `sample_durations` is given each sample carries its duration
+    (flag 0x100) together with a size (0x200)."""
+    if sample_durations is None:
+        return _box(b"trun", struct.pack(">II", 0x000001, count) + struct.pack(">i", 0))
+    flags = 0x000001 | 0x100 | 0x200
+    out = struct.pack(">II", flags, len(sample_durations)) + struct.pack(">i", 0)
+    for duration in sample_durations:
+        out += struct.pack(">II", duration, 100)
+    return _box(b"trun", out)
+
+
+def _moof(traf_children: bytes) -> bytes:
+    return _box(b"moof", _box(b"mfhd", struct.pack(">II", 0, 1)) + _box(b"traf", traf_children))
+
+
+FTYP = _box(b"ftyp", b"isom" + struct.pack(">I", 512) + b"isomiso2mp41")
+
+
+def _mp4(
+    *, mvhd: bytes, extra_moov: bytes = b"", after: bytes = b"", mode: str = "normal"
+) -> bytes:
+    return FTYP + _box(b"moov", mvhd + extra_moov, mode) + after + _box(b"mdat", bytes(32))
+
+
+# -- WebM / Matroska (EBML) ----------------------------------------------
+
+UNKNOWN_SIZE = b"\x01\xff\xff\xff\xff\xff\xff\xff"
+
+
+def _vint_size(n: int) -> bytes:
+    for length in range(1, 9):
+        if n < (1 << (7 * length)) - 1:
+            return (n | (1 << (7 * length))).to_bytes(length, "big")
+    raise ValueError(n)
+
+
+def _el(ident: bytes, payload: bytes = b"", *, unknown: bool = False) -> bytes:
+    size = UNKNOWN_SIZE if unknown else _vint_size(len(payload))
+    return ident + size + payload
+
+
+def _uint(value: int) -> bytes:
+    return value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+
+
+EBML_HEAD = _el(b"\x1a\x45\xdf\xa3", _el(b"\x42\x82", b"webm"))
+
+
+def _simple_block(rel_ms: int, track: int = 1, payload: bytes = b"\x00\x00") -> bytes:
+    return _el(b"\xa3", bytes([0x80 | track]) + struct.pack(">h", rel_ms) + b"\x80" + payload)
+
+
+def _block_group(rel_ms: int, duration_ms: int | None, track: int = 1) -> bytes:
+    block = _el(b"\xa1", bytes([0x80 | track]) + struct.pack(">h", rel_ms) + b"\x00" + b"\x00\x00")
+    extra = _el(b"\x9b", _uint(duration_ms)) if duration_ms is not None else b""
+    return _el(b"\xa0", block + extra)
+
+
+def _cluster(timecode_ms: int, blocks: bytes, *, unknown: bool = False) -> bytes:
+    return _el(b"\x1f\x43\xb6\x75", _el(b"\xe7", _uint(timecode_ms)) + blocks, unknown=unknown)
+
+
+def _webm_info(*, duration: bytes | None = None, scale: int | None = None) -> bytes:
+    body = b""
+    if scale is not None:
+        body += _el(b"\x2a\xd7\xb1", _uint(scale))
+    if duration is not None:
+        body += _el(b"\x44\x89", duration)
+    return _el(b"\x15\x49\xa9\x66", body)
+
+
+def _f64(value: float) -> bytes:
+    return struct.pack(">d", value)
+
+
+def _f32(value: float) -> bytes:
+    return struct.pack(">f", value)
+
+
+def _webm(info: bytes, clusters: bytes = b"", *, unknown_segment: bool = False) -> bytes:
+    return EBML_HEAD + _el(b"\x18\x53\x80\x67", info + clusters, unknown=unknown_segment)
+
+
+def _webm_stream(seconds: float, *, step_ms: int = 20, per_cluster_s: int = 1) -> bytes:
+    """Chrome-like recorder output: unknown-size Segment and Clusters, no Duration."""
+    total_ms = round(seconds * 1000)
+    clusters = b""
+    for start in range(0, total_ms + 1, per_cluster_s * 1000):
+        blocks = b"".join(
+            _simple_block(rel)
+            for rel in range(0, min(per_cluster_s * 1000, total_ms + 1 - start), step_ms)
+        )
+        clusters += _cluster(start, blocks, unknown=True)
+    return _webm(_webm_info(), clusters, unknown_segment=True)
+
+
+# -- Ogg --------------------------------------------------------------------
+
+
+def _ogg_page(granule: int, packets: list[bytes], *, serial: int = 1, seq: int = 0, htype: int = 0):
+    lacing = b""
+    for packet in packets:
+        lacing += b"\xff" * (len(packet) // 255) + bytes([len(packet) % 255])
+    head = b"OggS" + struct.pack("<BBqIIIB", 0, htype, granule, serial, seq, 0, len(lacing))
+    return head + lacing + b"".join(packets)
+
+
+def _opus_head(pre_skip: int) -> bytes:
+    return b"OpusHead" + struct.pack("<BBHIhB", 1, 1, pre_skip, 48000, 0, 0)
+
+
+def _ogg_opus(seconds: float, pre_skip: int = 312, *, tail: bytes = b"") -> bytes:
+    final = round(seconds * 48000) + pre_skip
+    return (
+        _ogg_page(0, [_opus_head(pre_skip)], seq=0, htype=2)
+        + _ogg_page(0, [b"OpusTags" + struct.pack("<II", 0, 0)], seq=1)
+        + _ogg_page(final // 2, [b"\x00" * 40], seq=2)
+        + _ogg_page(final, [b"\x00" * 40], seq=3, htype=4)
+        + tail
+    )
+
+
+def _vorbis_id(rate: int) -> bytes:
+    return b"\x01vorbis" + struct.pack("<IBIiiiBB", 0, 1, rate, 0, 0, 0, 0xB8, 1)
+
+
+def _ogg_vorbis(seconds: float, rate: int = 44100) -> bytes:
+    return _ogg_page(0, [_vorbis_id(rate)], htype=2) + _ogg_page(
+        round(seconds * rate), [b"\x00" * 40], seq=1, htype=4
+    )
+
+
+# -- 1. Declared durations ----------------------------------------------------
+
+
+@pytest.mark.parametrize("seconds", [5.0, 30.0])
+def test_duration_wav_reads_data_size_over_byte_rate(seconds: float) -> None:
+    assert _duration(_wav(seconds)) == pytest.approx(seconds, abs=0.01)
+
+
+def test_duration_wav_uses_the_fmt_byte_rate_not_the_sample_rate() -> None:
+    assert _duration(_wav(4.0, byte_rate=32000, sample_rate=16000)) == pytest.approx(4.0, abs=0.01)
+
+
+@pytest.mark.parametrize("seconds", [5.0, 30.0])
+def test_duration_mp4_reads_mvhd_version_0(seconds: float) -> None:
+    data = _mp4(mvhd=_mvhd(round(seconds * 1000), 1000))
+    assert _duration(data) == pytest.approx(seconds, abs=0.01)
+
+
+@pytest.mark.parametrize("seconds", [5.0, 30.0])
+def test_duration_mp4_reads_mvhd_version_1(seconds: float) -> None:
+    data = _mp4(mvhd=_mvhd(round(seconds * 90000), 90000, version=1))
+    assert _duration(data) == pytest.approx(seconds, abs=0.01)
+
+
+def test_duration_mp4_divides_by_the_mvhd_timescale() -> None:
+    assert _duration(_mp4(mvhd=_mvhd(240000, 48000))) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_mp4_reads_a_box_with_a_64_bit_largesize() -> None:
+    data = _mp4(mvhd=_mvhd(30000), mode="large")
+    assert _duration(data) == pytest.approx(30.0, abs=0.01)
+
+
+def test_duration_mp4_reads_a_moov_that_extends_to_end_of_file() -> None:
+    data = FTYP + _box(b"moov", _mvhd(5000), mode="zero")
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_mp4_finds_moov_after_a_large_mdat() -> None:
+    data = FTYP + _box(b"mdat", bytes(5000), mode="large") + _box(b"moov", _mvhd(30000))
+    assert _duration(data) == pytest.approx(30.0, abs=0.01)
+
+
+@pytest.mark.parametrize("seconds", [5.0, 30.0])
+@pytest.mark.parametrize("width", ["f64", "f32"])
+def test_duration_webm_reads_the_header_duration(seconds: float, width: str) -> None:
+    raw = _f64(seconds * 1000) if width == "f64" else _f32(seconds * 1000)
+    data = _webm(_webm_info(duration=raw))
+    assert _duration(data) == pytest.approx(seconds, abs=0.01)
+
+
+def test_duration_webm_applies_a_non_default_timecode_scale() -> None:
+    # 5000 ticks of 1 ms vs the same 5000 ticks of 10 ms: the latter is 50 s.
+    data = _webm(_webm_info(duration=_f64(5000.0), scale=10_000_000))
+    assert _duration(data) == pytest.approx(50.0, abs=0.01)
+
+
+def test_duration_webm_applies_a_timecode_scale_below_the_default() -> None:
+    data = _webm(_webm_info(duration=_f64(5_000_000.0), scale=1000))
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_webm_reads_a_header_duration_inside_an_unknown_size_segment() -> None:
+    data = _webm(_webm_info(duration=_f64(30000.0)), unknown_segment=True)
+    assert _duration(data) == pytest.approx(30.0, abs=0.01)
+
+
+@pytest.mark.parametrize("seconds", [5.0, 30.0])
+def test_duration_ogg_opus_subtracts_pre_skip(seconds: float) -> None:
+    assert _duration(_ogg_opus(seconds, pre_skip=312)) == pytest.approx(seconds, abs=0.01)
+
+
+@pytest.mark.parametrize("seconds", [5.0, 30.0])
+def test_duration_ogg_vorbis_divides_granule_by_the_sample_rate(seconds: float) -> None:
+    assert _duration(_ogg_vorbis(seconds, 44100)) == pytest.approx(seconds, abs=0.01)
+
+
+def test_duration_ogg_opus_ignores_a_truncated_last_page() -> None:
+    whole = _ogg_opus(5.0)
+    cut = _ogg_page(48000 * 99, [b"\x00" * 40], seq=9)[:-10]
+    assert _duration(whole + cut) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_ogg_uses_only_the_first_logical_stream() -> None:
+    other = _ogg_page(48000 * 99, [b"\x00" * 40], serial=77, seq=0)
+    assert _duration(_ogg_opus(5.0, tail=other)) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_ogg_flac_is_unknown() -> None:
+    flac = _ogg_page(0, [b"\x7fFLAC" + bytes(40)], htype=2) + _ogg_page(
+        44100 * 30, [b"\x00" * 40], seq=1
+    )
+    assert _duration(flac) is None
+
+
+# -- 2. Streamed recorder output ------------------------------------------------
+
+
+@pytest.mark.parametrize("seconds", [10.0, 30.0])
+def test_duration_webm_stream_without_duration_is_read_from_block_timestamps(
+    seconds: float,
+) -> None:
+    assert _duration(_webm_stream(seconds)) == pytest.approx(seconds, abs=0.1)
+
+
+def test_duration_webm_stream_over_the_limit_is_measured_in_seconds_not_ticks() -> None:
+    value = _duration(_webm_stream(30.0))
+    assert value is not None and 29.0 <= value <= 31.0
+
+
+def test_duration_webm_stream_subtracts_the_earliest_block_start() -> None:
+    blocks = b"".join(_simple_block(rel) for rel in range(0, 5000, 20))
+    data = _webm(_webm_info(), _cluster(40_000, blocks, unknown=True), unknown_segment=True)
+    assert _duration(data) == pytest.approx(5.0, abs=0.1)
+
+
+def test_duration_webm_stream_adds_the_signed_relative_timecode_to_the_cluster() -> None:
+    first = _cluster(10_000, _simple_block(-500) + _simple_block(0), unknown=True)
+    last = _cluster(14_000, _simple_block(0) + _simple_block(500), unknown=True)
+    data = _webm(_webm_info(), first + last, unknown_segment=True)
+    assert _duration(data) == pytest.approx(5.0, abs=0.05)  # 14.5 s - 9.5 s
+
+
+def test_duration_webm_stream_ends_the_last_block_after_its_block_duration() -> None:
+    blocks = _block_group(0, 1000) + _block_group(1000, 4000)
+    data = _webm(_webm_info(), _cluster(0, blocks), unknown_segment=True)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_webm_stream_reads_a_block_group_without_block_duration() -> None:
+    blocks = _block_group(0, None) + _block_group(5000, None)
+    data = _webm(_webm_info(), _cluster(0, blocks), unknown_segment=True)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_webm_stream_with_known_size_clusters_and_scale() -> None:
+    blocks = b"".join(_simple_block(rel) for rel in range(0, 3000, 20))
+    clusters = _cluster(0, blocks) + _cluster(3000, blocks)
+    data = _webm(_webm_info(scale=2_000_000), clusters)  # ticks of 2 ms
+    assert _duration(data) == pytest.approx(12.0, abs=0.2)
+
+
+def test_duration_webm_with_no_blocks_and_no_duration_is_unknown() -> None:
+    assert _duration(_webm(_webm_info(), b"", unknown_segment=True)) is None
+
+
+def _fragmented_mp4(moov_extra: bytes, moofs: bytes, mvhd_duration: int = 0) -> bytes:
+    moov_children = _trak(1, 48000) + moov_extra
+    return FTYP + _box(b"moov", _mvhd(mvhd_duration, 1000) + moov_children) + moofs
+
+
+def test_duration_fragmented_mp4_prefers_mvex_mehd_fragment_duration() -> None:
+    data = _fragmented_mp4(_box(b"mvex", _mehd(30000) + _trex(1, 960)), b"")
+    assert _duration(data) == pytest.approx(30.0, abs=0.01)
+
+
+def test_duration_fragmented_mp4_reads_mehd_version_1() -> None:
+    data = _fragmented_mp4(_box(b"mvex", _mehd(5000, version=1) + _trex(1, 960)), b"")
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+@pytest.mark.parametrize(("samples", "seconds"), [(250, 5.0), (1500, 30.0)])
+def test_duration_fragmented_mp4_sums_trun_sample_durations(samples: int, seconds: float) -> None:
+    moofs = b""
+    for _ in range(samples // 50):
+        moofs += _moof(_tfhd(1) + _trun(0, [960] * 50))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 0)), moofs)
+    assert _duration(data) == pytest.approx(seconds, abs=0.01)
+
+
+def test_duration_fragmented_mp4_falls_back_to_the_tfhd_default_sample_duration() -> None:
+    moofs = b"".join(_moof(_tfhd(1, 960) + _trun(50)) for _ in range(5))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 111)), moofs)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)  # 250 * 960 / 48000
+
+
+def test_duration_fragmented_mp4_falls_back_to_the_trex_default_sample_duration() -> None:
+    moofs = b"".join(_moof(_tfhd(1) + _trun(50)) for _ in range(5))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 960)), moofs)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_fragmented_mp4_per_sample_duration_beats_the_defaults() -> None:
+    moofs = _moof(_tfhd(1, 111) + _trun(0, [960] * 100))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 222)), moofs)
+    assert _duration(data) == pytest.approx(2.0, abs=0.01)
+
+
+def test_duration_fragmented_mp4_uses_the_timescale_of_the_matching_track() -> None:
+    traks = _trak(1, 8000) + _trak(2, 48000)
+    moofs = _moof(_tfhd(2) + _trun(0, [960] * 250))
+    data = FTYP + _box(b"moov", _mvhd(0) + traks + _box(b"mvex", _trex(2, 0))) + moofs
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_fragmented_mp4_without_any_duration_source_is_unknown() -> None:
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 0)), b"")
+    assert _duration(data) is None
+
+
+@pytest.mark.parametrize("declared", [0, 0xFFFFFFFF])
+def test_duration_streamed_wav_uses_the_bytes_actually_present(declared: int) -> None:
+    data = _wav(30.0, declared=declared)
+    assert _duration(data) == pytest.approx(30.0, abs=0.01)
+
+
+def test_duration_truncated_wav_uses_the_bytes_actually_present() -> None:
+    data = _wav(30.0, declared=16000 * 60, present=16000 * 30)
+    assert _duration(data) == pytest.approx(30.0, abs=0.01)
+
+
+def test_duration_wav_ignores_a_declared_size_below_the_present_bytes() -> None:
+    assert _duration(_wav(5.0, declared=16000 * 2, present=16000 * 5)) == pytest.approx(
+        2.0, abs=0.01
+    )
+
+
+def test_duration_ogg_opus_with_a_large_pre_skip() -> None:
+    assert _duration(_ogg_opus(5.0, pre_skip=3840)) == pytest.approx(5.0, abs=0.01)
+
+
+# -- 3. The threshold at the route ----------------------------------------------
+
+
+def test_audio_limit_constants() -> None:
+    assert _svc().MAX_AUDIO_SECONDS == 15.0
+    assert _svc().AUDIO_DURATION_TOLERANCE_SECONDS == 1.0
+
+
+def _wav_of(seconds: float) -> bytes:
+    return _wav(seconds, byte_rate=8000)
+
+
+def test_transcribe_accepts_a_clip_of_exactly_sixteen_seconds(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _wav_of(16.0), "audio/wav")
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+
+
+def test_transcribe_refuses_a_clip_over_sixteen_seconds(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _wav_of(16.5), "audio/wav")
+    _assert_error(response, 400, "AUDIO_TOO_LONG", "audio")
+    assert calls == []
+
+
+def test_transcribe_accepts_a_recorder_overrun_of_fifteen_point_four_seconds(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _wav_of(15.4), "audio/wav")
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+
+
+def test_transcribe_refuses_a_thirty_second_webm_stream_without_a_header_duration(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _webm_stream(30.0), "audio/webm")
+    _assert_error(response, 400, "AUDIO_TOO_LONG", "audio")
+    assert calls == []
+
+
+def test_transcribe_accepts_a_ten_second_webm_stream(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    assert _upload(client, _webm_stream(10.0), "audio/webm").status_code == 200
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("data", "content_type"),
+    [
+        (_mp4(mvhd=_mvhd(30000)), "audio/mp4"),
+        (_ogg_opus(30.0), "audio/ogg"),
+        (_webm(_webm_info(duration=_f64(30000.0))), "audio/webm"),
+    ],
+    ids=["mp4", "ogg", "webm"],
+)
+def test_transcribe_refuses_a_thirty_second_clip_in_each_container(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    data: bytes,
+    content_type: str,
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    _assert_error(_upload(client, data, content_type), 400, "AUDIO_TOO_LONG", "audio")
+    assert calls == []
+
+
+def test_transcribe_accepts_a_clip_whose_duration_is_unknown(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    assert _duration(SMALL_AUDIO) is None
+    response = _upload(client, SMALL_AUDIO)
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+
+
+def test_transcribe_refuses_a_too_long_clip_with_400_before_the_missing_key_503(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _wav_of(30.0), "audio/wav")
+    _assert_error(response, 400, "AUDIO_TOO_LONG", "audio")
+    assert calls == []
+
+
+def test_transcribe_still_answers_503_for_a_short_clip_without_a_key(
+    client: TestClient,
+) -> None:
+    _assert_error(_upload(client, _wav_of(5.0), "audio/wav"), 503, "OPENAI_NOT_CONFIGURED")
+
+
+def test_transcribe_measures_by_magic_bytes_not_the_declared_content_type(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _wav_of(30.0), "audio/webm")
+    _assert_error(response, 400, "AUDIO_TOO_LONG", "audio")
+    assert calls == []
+
+
+def test_transcribe_empty_and_oversize_checks_still_come_before_the_duration_check(
+    client: TestClient, openai_key: None
+) -> None:
+    _assert_error(_upload(client, b""), 400, "VALIDATION_ERROR", "audio")
+    too_big = _wav(1.0, byte_rate=8000, present=_svc().MAX_AUDIO_BYTES + 1)
+    assert _upload(client, too_big, "audio/wav").json()["code"] != "AUDIO_TOO_LONG"
+
+
+# -- 4. Robustness ----------------------------------------------------------------
+
+_VALID_SAMPLES: dict[str, bytes] = {
+    "wav": _wav(0.01, byte_rate=1000),
+    "mp4": _mp4(mvhd=_mvhd(5000)),
+    "mp4-frag": _fragmented_mp4(
+        _box(b"mvex", _trex(1, 960)), _moof(_tfhd(1) + _trun(0, [960] * 4))
+    ),
+    "webm-header": _webm(_webm_info(duration=_f64(5000.0))),
+    "webm-stream": _webm(
+        _webm_info(),
+        _cluster(0, _simple_block(0) + _simple_block(20), unknown=True),
+        unknown_segment=True,
+    ),
+    "webm-group": _webm(_webm_info(), _cluster(0, _block_group(0, 20) + _block_group(20, 20))),
+    "ogg-opus": _ogg_opus(0.1),
+    "ogg-vorbis": _ogg_vorbis(0.1),
+}
+
+
+def _assert_safe(value: Any) -> None:
+    assert value is None or (isinstance(value, float | int) and math.isfinite(value) and value >= 0)
+
+
+@pytest.mark.parametrize("name", sorted(_VALID_SAMPLES))
+def test_duration_never_raises_on_any_prefix_of_a_valid_sample(name: str) -> None:
+    sample = _VALID_SAMPLES[name]
+    assert len(sample) < 1500
+    for cut in range(len(sample) + 1):
+        _assert_safe(_duration(sample[:cut]))
+
+
+@pytest.mark.parametrize("name", sorted(_VALID_SAMPLES))
+def test_duration_never_raises_when_one_byte_of_a_valid_sample_is_corrupted(name: str) -> None:
+    sample = _VALID_SAMPLES[name]
+    rng = random.Random(7)
+    for position in range(len(sample)):
+        mutated = bytearray(sample)
+        mutated[position] = rng.choice([0x00, 0xFF, 0x7F, 0x80, rng.randrange(256)])
+        _assert_safe(_duration(bytes(mutated)))
+
+
+_MAGIC_HEADERS: dict[str, bytes] = {
+    "wav": b"RIFF\x00\x00\x00\x00WAVE",
+    "mp4": FTYP,
+    "webm": EBML_HEAD,
+    "webm-segment": EBML_HEAD + b"\x18\x53\x80\x67" + UNKNOWN_SIZE,
+    "ogg": b"OggS\x00\x02",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_MAGIC_HEADERS))
+def test_duration_never_raises_on_random_bytes_after_a_magic_header(name: str) -> None:
+    rng = random.Random(1234)
+    for _ in range(300):
+        tail = rng.randbytes(rng.randrange(0, 400))
+        _assert_safe(_duration(_MAGIC_HEADERS[name] + tail))
+
+
+def test_duration_never_raises_on_purely_random_bytes() -> None:
+    rng = random.Random(99)
+    for _ in range(300):
+        _assert_safe(_duration(rng.randbytes(rng.randrange(0, 300))))
+
+
+@pytest.mark.parametrize("data", [b"", b"\x00", b"RIFF", b"OggS", b"ftyp", b"\x1a\x45\xdf\xa3"])
+def test_duration_of_tiny_or_header_only_input_is_unknown(data: bytes) -> None:
+    assert _duration(data) is None
+
+
+def test_duration_of_mp3_bytes_is_unknown() -> None:
+    mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" + bytes(400)
+    assert _duration(mp3) is None
+
+
+@pytest.mark.parametrize("size", [0, 0xFFFFFFFF, 2**31])
+def test_duration_wav_with_zero_or_huge_riff_size_never_raises(size: int) -> None:
+    sample = _wav(1.0)
+    _assert_safe(_duration(b"RIFF" + struct.pack("<I", size) + sample[8:]))
+
+
+def test_duration_wav_with_zero_byte_rate_is_unknown_or_safe() -> None:
+    _assert_safe(_duration(_wav(1.0, byte_rate=0, present=100)))
+
+
+def test_duration_wav_with_zero_sample_rate_is_safe() -> None:
+    _assert_safe(_duration(_wav(1.0, sample_rate=0)))
+
+
+def test_duration_wav_with_a_huge_chunk_size_before_data_never_raises() -> None:
+    fmt = struct.pack("<HHIIHH", 1, 1, 8000, 16000, 2, 16)
+    body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+    body += b"LIST" + struct.pack("<I", 0xFFFFFFF0) + bytes(20)
+    _assert_safe(_duration(b"RIFF" + struct.pack("<I", len(body)) + body))
+
+
+def test_duration_mp4_with_a_zero_timescale_is_unknown_or_safe() -> None:
+    _assert_safe(_duration(_mp4(mvhd=_mvhd(5000, 0))))
+
+
+def test_duration_mp4_with_a_zero_mdhd_timescale_is_safe() -> None:
+    moofs = _moof(_tfhd(1) + _trun(0, [960] * 10))
+    data = FTYP + _box(b"moov", _mvhd(0) + _trak(1, 0) + _box(b"mvex", _trex(1, 0))) + moofs
+    _assert_safe(_duration(data))
+
+
+def test_duration_mp4_box_size_smaller_than_its_header_never_raises() -> None:
+    for size in (2, 4, 7):
+        bad = struct.pack(">I", size) + b"moov" + _mvhd(5000)
+        _assert_safe(_duration(FTYP + bad))
+
+
+def test_duration_mp4_nested_box_larger_than_its_parent_never_raises() -> None:
+    inner = struct.pack(">I", 0x00FFFFFF) + b"mvhd" + bytes(100)
+    _assert_safe(_duration(FTYP + _box(b"moov", inner)))
+    huge_large = struct.pack(">I", 1) + b"moov" + struct.pack(">Q", 2**63) + bytes(50)
+    _assert_safe(_duration(FTYP + huge_large))
+    short_large = struct.pack(">I", 1) + b"moov" + struct.pack(">Q", 3) + bytes(50)
+    _assert_safe(_duration(FTYP + short_large))
+
+
+def test_duration_mp4_trun_claiming_four_billion_samples_in_a_tiny_box_is_safe() -> None:
+    trun = _box(b"trun", struct.pack(">II", 0x100, 2**32 - 1) + struct.pack(">I", 960))
+    moofs = _moof(_tfhd(1) + trun)
+    data = FTYP + _box(b"moov", _mvhd(0) + _trak(1, 48000) + _box(b"mvex", _trex(1, 960))) + moofs
+    started = time.perf_counter()
+    value = _duration(data)
+    assert time.perf_counter() - started < 2.0
+    _assert_safe(value)
+    # Only the 4 bytes of sample data exist; the claimed 2**32-1 samples are not believable
+    # as a 90 000-hour clip, so a known value must stay within what the box can hold.
+    assert value is None or value < 3600
+
+
+def test_duration_mp4_trun_without_per_sample_durations_and_huge_count_is_bounded() -> None:
+    moofs = _moof(_tfhd(1, 960) + _trun(2**32 - 1))
+    data = FTYP + _box(b"moov", _mvhd(0) + _trak(1, 48000) + _box(b"mvex", _trex(1, 0))) + moofs
+    started = time.perf_counter()
+    _assert_safe(_duration(data))
+    assert time.perf_counter() - started < 2.0
+
+
+def test_duration_webm_with_a_zero_length_vint_never_raises() -> None:
+    _assert_safe(_duration(EBML_HEAD + b"\x18\x53\x80\x67" + b"\x00" + bytes(40)))
+    _assert_safe(_duration(EBML_HEAD + b"\x00" * 64))
+    _assert_safe(_duration(b"\x00\x00\x00\x00" + EBML_HEAD))
+
+
+def test_duration_webm_with_a_size_larger_than_its_parent_never_raises() -> None:
+    info = b"\x15\x49\xa9\x66" + _vint_size(10**6) + _el(b"\x44\x89", _f64(5000.0))
+    _assert_safe(_duration(EBML_HEAD + _el(b"\x18\x53\x80\x67", info)))
+    cluster = b"\x1f\x43\xb6\x75" + b"\x01\x00\x00\x00\x00\x00\x00\x10" + _el(b"\xe7", b"\x00")
+    _assert_safe(_duration(_webm(_webm_info(), cluster, unknown_segment=True)))
+
+
+def test_duration_webm_with_a_zero_timecode_scale_is_safe() -> None:
+    _assert_safe(_duration(_webm(_webm_info(duration=_f64(5000.0), scale=0))))
+
+
+def test_duration_webm_with_a_gigantic_timecode_scale_is_safe() -> None:
+    _assert_safe(_duration(_webm(_webm_info(duration=_f64(5000.0), scale=2**63))))
+
+
+@pytest.mark.parametrize("width", ["f64", "f32"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, -5000.0, -0.0, 3e38])
+def test_duration_webm_nan_inf_negative_or_absurd_duration_is_none_or_finite_non_negative(
+    width: str, bad: float
+) -> None:
+    raw = _f64(bad) if width == "f64" else _f32(bad)
+    value = _duration(_webm(_webm_info(duration=raw)))
+    assert value is None or (math.isfinite(value) and value >= 0)
+
+
+def test_duration_webm_negative_duration_is_never_reported_as_negative() -> None:
+    value = _duration(_webm(_webm_info(duration=_f64(-5000.0))))
+    assert value is None or value >= 0
+
+
+def test_duration_webm_duration_with_a_non_float_width_is_safe() -> None:
+    for width in (0, 1, 2, 3, 5, 16):
+        _assert_safe(_duration(_webm(_webm_info(duration=bytes([0x40]) * width))))
+
+
+def test_duration_ogg_with_zero_sample_rate_is_safe() -> None:
+    _assert_safe(_duration(_ogg_vorbis(5.0, rate=0)))
+
+
+def test_duration_ogg_opus_granule_below_pre_skip_is_safe() -> None:
+    page = _ogg_page(0, [_opus_head(312)], htype=2) + _ogg_page(100, [b"\x00" * 10], seq=1)
+    _assert_safe(_duration(page))
+
+
+def test_duration_ogg_with_a_negative_or_huge_granule_is_safe() -> None:
+    for granule in (-1, -(2**62), 2**62, 2**63 - 1):
+        page = _ogg_page(0, [_opus_head(312)], htype=2) + _ogg_page(granule, [b"\x00"], seq=1)
+        _assert_safe(_duration(page))
+
+
+def test_duration_ogg_with_a_lacing_table_longer_than_the_data_is_safe() -> None:
+    page = b"OggS" + struct.pack("<BBqIIIB", 0, 2, 0, 1, 0, 0, 255) + b"\xff" * 255 + b"x"
+    _assert_safe(_duration(page))
+
+
+_ONE_MB = 1_000_000
+
+
+def _timed(data: bytes) -> tuple[Any, float]:
+    started = time.perf_counter()
+    value = _duration(data)
+    return value, time.perf_counter() - started
+
+
+def test_duration_one_megabyte_of_tiny_webm_elements_finishes_quickly() -> None:
+    void = _el(b"\xec")  # a 2-byte Void element
+    data = EBML_HEAD + _el(b"\x18\x53\x80\x67", void * (_ONE_MB // 2), unknown=True)
+    value, elapsed = _timed(data)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_tiny_webm_blocks_in_one_cluster_finishes_quickly() -> None:
+    blocks = _simple_block(0, payload=b"") * (_ONE_MB // 6)
+    data = _webm(_webm_info(), _cluster(0, blocks, unknown=True), unknown_segment=True)
+    value, elapsed = _timed(data)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_tiny_webm_clusters_finishes_quickly() -> None:
+    clusters = _cluster(0, b"", unknown=True) * (_ONE_MB // 11)
+    value, elapsed = _timed(_webm(_webm_info(), clusters, unknown_segment=True))
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_tiny_mp4_boxes_finishes_quickly() -> None:
+    data = FTYP + _box(b"free") * (_ONE_MB // 8)
+    value, elapsed = _timed(data)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_tiny_nested_moof_boxes_finishes_quickly() -> None:
+    tiny_moof = _moof(_tfhd(1) + _trun(0, [1]))
+    moov = _box(b"moov", _mvhd(0) + _trak(1, 48000) + _box(b"mvex", _trex(1, 0)))
+    data = FTYP + moov + tiny_moof * (_ONE_MB // len(tiny_moof))
+    value, elapsed = _timed(data)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_deeply_nested_boxes_finishes_quickly() -> None:
+    # Headers are collected innermost first and joined once (prepending would be quadratic).
+    headers, size = [], 16
+    while size <= _ONE_MB:
+        size += 8
+        headers.append(struct.pack(">I", size) + b"moov")
+    inner = b"".join(reversed(headers)) + b"\x00" * 16
+    value, elapsed = _timed(FTYP + inner)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_deeply_nested_ebml_finishes_quickly() -> None:
+    headers, size = [], 2
+    while size < _ONE_MB:
+        header = b"\x18\x53\x80\x67" + _vint_size(size)
+        headers.append(header)
+        size += len(header)
+    inner = b"".join(reversed(headers)) + b"\xec\x80"
+    value, elapsed = _timed(EBML_HEAD + inner)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_tiny_ogg_pages_finishes_quickly() -> None:
+    page = _ogg_page(0, [b""], seq=0)
+    data = _ogg_page(0, [_opus_head(0)], htype=2) + page * (_ONE_MB // len(page))
+    value, elapsed = _timed(data)
+    _assert_safe(value)
+    assert elapsed < 2.0
+
+
+def test_duration_one_megabyte_of_zero_bytes_after_each_magic_finishes_quickly() -> None:
+    for header in _MAGIC_HEADERS.values():
+        value, elapsed = _timed(header + bytes(_ONE_MB))
+        _assert_safe(value)
+        assert elapsed < 2.0
+
+
+# -- 5. No copy of the audio is kept ----------------------------------------------
+
+
+def test_duration_measurement_writes_nothing_to_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    disk_events: list[str] = []
+
+    def forbid(name: str) -> Callable[..., Any]:
+        def blocked(*args: Any, **kwargs: Any) -> Any:
+            disk_events.append(name)
+            raise AssertionError(f"{name} must not be used for voice audio")
+
+        return blocked
+
+    original_open = builtins.open
+    original_os_open = os.open
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+    def guarded_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(flag in mode for flag in "wax+"):
+            disk_events.append(f"open({file!r}, {mode!r})")
+        return original_open(file, mode, *args, **kwargs)
+
+    def guarded_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> Any:
+        if flags & write_flags:
+            disk_events.append(f"os.open({path!r})")
+        return original_os_open(path, flags, *args, **kwargs)
+
+    for name in (
+        "NamedTemporaryFile",
+        "TemporaryFile",
+        "SpooledTemporaryFile",
+        "mkstemp",
+        "mkdtemp",
+    ):
+        monkeypatch.setattr(tempfile, name, forbid(f"tempfile.{name}"))
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+    monkeypatch.setattr(os, "open", guarded_os_open)
+
+    for sample in _VALID_SAMPLES.values():
+        _duration(sample)
+    _duration(_webm_stream(30.0))
+
+    assert disk_events == []
+
+
+def test_transcribe_too_long_refusal_never_touches_disk_or_logs_the_audio(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    disk_events: list[str] = []
+    original_open = builtins.open
+
+    def guarded_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(flag in mode for flag in "wax+"):
+            disk_events.append(f"open({file!r}, {mode!r})")
+        return original_open(file, mode, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as guard:
+        guard.setattr(builtins, "open", guarded_open)
+        response = _upload(client, _wav_of(30.0), "audio/wav")
+
+    _assert_error(response, 400, "AUDIO_TOO_LONG", "audio")
+    assert calls == []
+    assert disk_events == []
+    assert fake_db.storage_touched == 0
+
+
+# -- 6. Optional fields, ordering and sentinels ------------------------------------
+
+
+def _tfhd_flags(
+    flags: int, *, track_id: int = 1, base_offset: int = 0, desc: int = 0, duration: int = 0
+) -> bytes:
+    body = struct.pack(">II", 0x020000 | flags, track_id)
+    if flags & 0x01:
+        body += struct.pack(">Q", base_offset)
+    if flags & 0x02:
+        body += struct.pack(">I", desc)
+    if flags & 0x08:
+        body += struct.pack(">I", duration)
+    return _box(b"tfhd", body)
+
+
+def _trun_flags(flags: int, durations: list[int]) -> bytes:
+    body = struct.pack(">II", flags, len(durations))
+    if flags & 0x01:
+        body += struct.pack(">i", 0x1234)
+    if flags & 0x04:
+        body += struct.pack(">I", 0x02000000)  # first_sample_flags
+    for duration in durations:
+        if flags & 0x100:
+            body += struct.pack(">I", duration)
+        if flags & 0x200:
+            body += struct.pack(">I", 100)
+    return _box(b"trun", body)
+
+
+@pytest.mark.parametrize("tfhd_flags", [0x01 | 0x02 | 0x08, 0x02 | 0x08, 0x01 | 0x08])
+def test_duration_fragmented_mp4_reads_tfhd_default_after_the_optional_fields(
+    tfhd_flags: int,
+) -> None:
+    tfhd = _tfhd_flags(tfhd_flags, base_offset=0x0000_0001_0000_0003, desc=0x7777, duration=960)
+    moofs = b"".join(_moof(tfhd + _trun(50)) for _ in range(5))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 111)), moofs)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+@pytest.mark.parametrize("trun_flags", [0x04 | 0x100, 0x01 | 0x04 | 0x100, 0x01 | 0x100])
+def test_duration_fragmented_mp4_reads_trun_durations_after_the_optional_fields(
+    trun_flags: int,
+) -> None:
+    moofs = _moof(_tfhd(1) + _trun_flags(trun_flags, [960] * 250))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 111)), moofs)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_fragmented_mp4_trun_with_first_sample_flags_and_sizes() -> None:
+    moofs = _moof(_tfhd(1) + _trun_flags(0x04 | 0x100 | 0x200, [960] * 250))
+    data = _fragmented_mp4(_box(b"mvex", _trex(1, 111)), moofs)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_webm_stream_takes_the_earliest_block_from_any_cluster_not_the_first() -> None:
+    late = _cluster(5000, _simple_block(0), unknown=True)
+    early = _cluster(0, _simple_block(0) + _simple_block(1000), unknown=True)
+    data = _webm(_webm_info(), late + early, unknown_segment=True)
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_webm_stream_ignores_a_block_before_its_clusters_timecode() -> None:
+    first = _cluster(1000, _simple_block(0), unknown=True)
+    # The 9000 ms block precedes this cluster's Timecode: reusing the previous
+    # cluster's timecode (1000) would put it at 10 s and give a 9 s clip.
+    second = _el(
+        b"\x1f\x43\xb6\x75",
+        _simple_block(9000) + _el(b"\xe7", _uint(2000)) + _simple_block(0),
+        unknown=True,
+    )
+    data = _webm(_webm_info(), first + second, unknown_segment=True)
+    assert _duration(data) == pytest.approx(1.0, abs=0.01)
+
+
+def test_duration_wav_skips_the_pad_byte_after_an_odd_sized_chunk() -> None:
+    plain = _wav(5.0)
+    fmt_end = 12 + 8 + 16
+    odd = b"LIST" + struct.pack("<I", 3) + b"abc" + b"\x00"
+    body = plain[8:fmt_end] + odd + plain[fmt_end:]
+    data = b"RIFF" + struct.pack("<I", len(body)) + body
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_mp4_mvhd_all_ones_v0_falls_back_to_mehd() -> None:
+    data = _fragmented_mp4(
+        _box(b"mvex", _mehd(5000) + _trex(1, 960)), b"", mvhd_duration=0xFFFFFFFF
+    )
+    assert _duration(data) == pytest.approx(5.0, abs=0.01)
+
+
+def test_duration_mp4_mvhd_all_ones_v1_falls_back_to_mehd() -> None:
+    moov = _box(
+        b"moov",
+        _mvhd(2**64 - 1, 1000, version=1) + _trak(1, 48000) + _box(b"mvex", _mehd(5000)),
+    )
+    assert _duration(FTYP + moov) == pytest.approx(5.0, abs=0.01)
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_duration_mp4_mvhd_all_ones_falls_back_to_fragments(version: int) -> None:
+    ones = 2**32 - 1 if version == 0 else 2**64 - 1
+    moofs = b"".join(_moof(_tfhd(1) + _trun(0, [960] * 50)) for _ in range(5))
+    moov = _box(
+        b"moov",
+        _mvhd(ones, 1000, version=version) + _trak(1, 48000) + _box(b"mvex", _trex(1, 0)),
+    )
+    assert _duration(FTYP + moov + moofs) == pytest.approx(5.0, abs=0.01)
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_duration_mp4_mvhd_all_ones_without_a_fallback_is_unknown(version: int) -> None:
+    ones = 2**32 - 1 if version == 0 else 2**64 - 1
+    assert _duration(_mp4(mvhd=_mvhd(ones, 1000, version=version))) is None
+
+
+def test_transcribe_checks_the_content_type_before_the_duration(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_transcription", returns="ok")
+    response = _upload(client, _wav_of(30.0), "image/png")
+    _assert_error(response, 400, "UNSUPPORTED_AUDIO_TYPE", "audio")
+    assert calls == []
+
+
+def test_duration_long_low_bitrate_webm_stream_past_the_element_budget_is_still_refused() -> None:
+    """About 65k blocks in under 1 MB (a long, low-bitrate recording) exceeds the parser's
+    element budget; the span read so far is a lower bound and already over the limit."""
+    data = _webm_stream(1300, step_ms=20, per_cluster_s=10)
+    assert len(data) <= _svc().MAX_AUDIO_BYTES
+    seconds = _duration(data)
+    assert seconds is not None
+    assert 16.0 < seconds <= 1300.0

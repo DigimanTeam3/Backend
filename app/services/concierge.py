@@ -20,12 +20,13 @@ import json
 import logging
 import math
 import re
+import struct
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from openai import APITimeoutError, AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
@@ -372,8 +373,351 @@ _CANONICAL_AUDIO_TYPES: dict[str, str] = {
 }
 
 
+# --------------------------------------------------------------------------
+# S16 audio duration, read from the container in memory (INV-8: nothing on disk)
+# --------------------------------------------------------------------------
+
+MAX_AUDIO_SECONDS: float = 15.0
+# A recorder stopped by a 15 s timer measures slightly over 15 s, so the refusal starts
+# above MAX_AUDIO_SECONDS + this margin (16.0 s itself is accepted).
+AUDIO_DURATION_TOLERANCE_SECONDS: float = 1.0
+# Container elements visited for one clip, which bounds the CPU a hostile 1 MB input can
+# cost (about 0.2 s at worst). A real 1 MB recording needs far fewer: Opus at 32 kbps is
+# about 12,500 WebM blocks. When it runs out, WebM and Ogg keep the duration measured so
+# far (a lower bound) and the other formats count as unknown.
+_MAX_CONTAINER_ELEMENTS = 50_000
+
+
+class _UnknownDuration(Exception):
+    """Raised inside the parsers; `audio_duration_seconds` turns it into None."""
+
+
+class _Budget:
+    def __init__(self) -> None:
+        self.left = _MAX_CONTAINER_ELEMENTS
+
+    def spend(self, count: int = 1) -> None:
+        if not self.take(count):
+            raise _UnknownDuration
+
+    def take(self, count: int = 1) -> bool:
+        """Spend `count`; False once the budget is used up."""
+        self.left -= count
+        return self.left >= 0
+
+
+def _uint(data: bytes, pos: int, size: int, order: Literal["big", "little"] = "big") -> int:
+    if pos < 0 or size <= 0 or pos + size > len(data):
+        raise _UnknownDuration
+    return int.from_bytes(data[pos : pos + size], order)
+
+
+def audio_duration_seconds(data: bytes) -> float | None:
+    """Seconds of audio the container says it holds, or None when that cannot be read.
+
+    The format is recognised by its magic bytes, not by the declared type. Truncated,
+    malformed or hostile bytes give None, never an exception. A duration the header
+    declares is preferred; streamed recorder output without one is measured from its
+    frames (WebM block timestamps, fragmented-MP4 sample durations, Ogg granules, the
+    WAV bytes present).
+    """
+    try:
+        budget = _Budget()
+        if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            seconds = _wav_duration(data, budget)
+        elif data[4:8] == b"ftyp":
+            seconds = _mp4_duration(data, budget)
+        elif data[:4] == b"\x1a\x45\xdf\xa3":
+            seconds = _webm_duration(data, budget)
+        elif data[:4] == b"OggS":
+            seconds = _ogg_duration(data, budget)
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - any parse problem means "unknown", never a 500
+        return None
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return None
+    return float(seconds)
+
+
+def _wav_duration(data: bytes, budget: _Budget) -> float | None:
+    """`data` chunk bytes / `fmt ` byte rate. A streamed or cut file counts the bytes present."""
+    pos, byte_rate = 12, 0
+    while pos + 8 <= len(data):
+        budget.spend()
+        chunk_id, size, body = data[pos : pos + 4], _uint(data, pos + 4, 4, "little"), pos + 8
+        if chunk_id == b"fmt ":
+            byte_rate = _uint(data, body + 8, 4, "little")
+        elif chunk_id == b"data":
+            available = len(data) - body
+            if size == 0 or size > available:
+                size = available
+            return size / byte_rate if byte_rate else None
+        pos = body + size + (size & 1)
+    return None
+
+
+def _mp4_boxes(
+    data: bytes, start: int, end: int, budget: _Budget
+) -> Iterator[tuple[bytes, int, int]]:
+    """(type, body start, box end) for each ISO BMFF box in [start, end).
+
+    A box that runs past its parent (a cut file) is clipped to the parent.
+    """
+    pos = start
+    while pos + 8 <= end:
+        budget.spend()
+        size, box_type, header = _uint(data, pos, 4), data[pos + 4 : pos + 8], 8
+        if size == 1:
+            size, header = _uint(data, pos + 8, 8), 16
+        elif size == 0:
+            size = end - pos
+        if size < header:
+            return
+        box_end = min(pos + size, end)
+        yield box_type, pos + header, box_end
+        pos = box_end
+
+
+def _mp4_time_fields(data: bytes, body: int) -> tuple[int, int]:
+    """(timescale, duration) of an `mvhd` or `mdhd` body; an all-ones duration is 0."""
+    if data[body] == 1:
+        timescale, duration, unknown = (
+            _uint(data, body + 20, 4),
+            _uint(data, body + 24, 8),
+            2**64 - 1,
+        )
+    else:
+        timescale, duration, unknown = (
+            _uint(data, body + 12, 4),
+            _uint(data, body + 16, 4),
+            2**32 - 1,
+        )
+    return timescale, 0 if duration == unknown else duration
+
+
+def _mp4_duration(data: bytes, budget: _Budget) -> float | None:
+    """`mvhd`, else `mehd`, else the summed `trun` sample durations of fragmented output."""
+    movie_timescale = movie_duration = fragment_duration = 0
+    track_timescales: dict[int, int] = {}
+    trex_durations: dict[int, int] = {}
+    fragment_units: dict[int, int] = {}
+    for box_type, body, end in _mp4_boxes(data, 0, len(data), budget):
+        if box_type == b"moov":
+            for child, child_body, child_end in _mp4_boxes(data, body, end, budget):
+                if child == b"mvhd":
+                    movie_timescale, movie_duration = _mp4_time_fields(data, child_body)
+                elif child == b"trak":
+                    track_id, timescale = _mp4_track(data, child_body, child_end, budget)
+                    if track_id is not None and timescale:
+                        track_timescales[track_id] = timescale
+                elif child == b"mvex":
+                    for item, item_body, _ in _mp4_boxes(data, child_body, child_end, budget):
+                        if item == b"mehd":
+                            width = 8 if data[item_body] == 1 else 4
+                            fragment_duration = _uint(data, item_body + 4, width)
+                        elif item == b"trex":
+                            track_id = _uint(data, item_body + 4, 4)
+                            trex_durations[track_id] = _uint(data, item_body + 12, 4)
+        elif box_type == b"moof":
+            for child, child_body, child_end in _mp4_boxes(data, body, end, budget):
+                if child == b"traf":
+                    _mp4_add_fragment(
+                        data, child_body, child_end, budget, trex_durations, fragment_units
+                    )
+    if movie_timescale and movie_duration:
+        return movie_duration / movie_timescale
+    if movie_timescale and fragment_duration:
+        return fragment_duration / movie_timescale
+    measured = [
+        units / track_timescales[track_id]
+        for track_id, units in fragment_units.items()
+        if track_timescales.get(track_id)
+    ]
+    return max(measured) if measured else None
+
+
+def _mp4_track(data: bytes, start: int, end: int, budget: _Budget) -> tuple[int | None, int]:
+    """(track_ID from `tkhd`, timescale from `mdia/mdhd`) of one `trak`."""
+    track_id, timescale = None, 0
+    for box_type, body, box_end in _mp4_boxes(data, start, end, budget):
+        if box_type == b"tkhd":
+            track_id = _uint(data, body + (20 if data[body] == 1 else 12), 4)
+        elif box_type == b"mdia":
+            for child, child_body, _ in _mp4_boxes(data, body, box_end, budget):
+                if child == b"mdhd":
+                    timescale = _mp4_time_fields(data, child_body)[0]
+    return track_id, timescale
+
+
+def _mp4_add_fragment(
+    data: bytes,
+    start: int,
+    end: int,
+    budget: _Budget,
+    trex_durations: dict[int, int],
+    fragment_units: dict[int, int],
+) -> None:
+    """Add one `traf`'s sample durations (in track timescale units) to `fragment_units`."""
+    track_id: int | None = None
+    default_duration: int | None = None
+    for box_type, body, box_end in _mp4_boxes(data, start, end, budget):
+        if box_type == b"tfhd":
+            flags, track_id, pos = _uint(data, body + 1, 3), _uint(data, body + 4, 4), body + 8
+            pos += 8 if flags & 0x01 else 0  # base_data_offset
+            pos += 4 if flags & 0x02 else 0  # sample_description_index
+            if flags & 0x08:
+                default_duration = _uint(data, pos, 4)
+        elif box_type == b"trun" and track_id is not None:
+            flags, count, pos = _uint(data, body + 1, 3), _uint(data, body + 4, 4), body + 8
+            pos += 4 if flags & 0x01 else 0  # data_offset
+            pos += 4 if flags & 0x04 else 0  # first_sample_flags
+            if flags & 0x100:
+                # Duration is the first per-sample field; read only entries that are present.
+                stride = 4 * bin(flags & 0xF00).count("1")
+                present = min(count, max(box_end - pos, 0) // stride)
+                budget.spend(present)
+                units = sum(_uint(data, pos + i * stride, 4) for i in range(present))
+            else:
+                sample_duration = default_duration
+                if sample_duration is None:
+                    sample_duration = trex_durations.get(track_id)
+                if sample_duration is None:
+                    continue
+                units = count * sample_duration
+            fragment_units[track_id] = fragment_units.get(track_id, 0) + units
+
+
+_EBML_MAGIC = 0x1A45DFA3
+# Master elements walked into rather than skipped (their size may be unknown in a stream).
+_EBML_SEGMENT, _EBML_INFO, _EBML_CLUSTER, _EBML_BLOCK_GROUP = (
+    0x18538067,
+    0x1549A966,
+    0x1F43B675,
+    0xA0,
+)
+_EBML_TIMECODE_SCALE, _EBML_DURATION, _EBML_CLUSTER_TIMECODE = 0x2AD7B1, 0x4489, 0xE7
+_EBML_SIMPLE_BLOCK, _EBML_BLOCK, _EBML_BLOCK_DURATION = 0xA3, 0xA1, 0x9B
+
+
+def _ebml_vint(data: bytes, pos: int, max_length: int) -> tuple[int, int, bool]:
+    """(value without the length marker, length, all value bits set) of the VINT at `pos`."""
+    first = _uint(data, pos, 1)
+    length = 9 - first.bit_length()
+    if first == 0 or length > max_length:
+        raise _UnknownDuration
+    raw = _uint(data, pos, length)
+    mask = (1 << (7 * length)) - 1
+    return raw & mask, length, raw & mask == mask
+
+
+def _webm_duration(data: bytes, budget: _Budget) -> float | None:
+    """`Info/Duration` × TimecodeScale, else the span of the block timestamps.
+
+    The walk is flat: Segment, Info, Cluster and BlockGroup are entered, every other
+    element is skipped by its size, so unknown-size Segments and Clusters (a recorder
+    writing a stream) need no end position.
+    """
+    end, pos = len(data), 0
+    scale, declared = 1_000_000, None
+    cluster_timecode: int | None = None
+    first_start: int | None = None
+    last_end: int | None = None
+    group_start: int | None = None
+    group_duration: int | None = None
+
+    def saw(start: int, stop: int) -> None:
+        nonlocal first_start, last_end
+        first_start = start if first_start is None else min(first_start, start)
+        last_end = stop if last_end is None else max(last_end, stop)
+
+    while pos < end and budget.take():
+        _, id_length, _ = _ebml_vint(data, pos, 4)
+        element_id = _uint(data, pos, id_length)
+        size, size_length, unknown_size = _ebml_vint(data, pos + id_length, 8)
+        body = pos + id_length + size_length
+        if element_id in (_EBML_SEGMENT, _EBML_INFO, _EBML_CLUSTER, _EBML_BLOCK_GROUP):
+            if element_id == _EBML_CLUSTER:
+                cluster_timecode = None
+            elif element_id == _EBML_BLOCK_GROUP:
+                group_start = group_duration = None
+            pos = body
+            continue
+        if unknown_size or body + size > end:
+            break  # cannot skip it, or the clip is cut here: use what was read
+        if element_id == _EBML_TIMECODE_SCALE and 0 < size <= 8:
+            scale = _uint(data, body, size)
+        elif element_id == _EBML_DURATION and size in (4, 8):
+            declared = struct.unpack(">f" if size == 4 else ">d", data[body : body + size])[0]
+        elif element_id == _EBML_CLUSTER_TIMECODE and 0 < size <= 8:
+            cluster_timecode = _uint(data, body, size)
+        elif element_id in (_EBML_SIMPLE_BLOCK, _EBML_BLOCK) and cluster_timecode is not None:
+            _, track_length, _ = _ebml_vint(data, body, 8)
+            relative = int.from_bytes(
+                data[body + track_length : body + track_length + 2], "big", signed=True
+            )
+            start = cluster_timecode + relative
+            saw(start, start)
+            if element_id == _EBML_BLOCK:
+                group_start = start
+                if group_duration is not None:
+                    saw(start, start + group_duration)
+        elif element_id == _EBML_BLOCK_DURATION and 0 < size <= 8:
+            group_duration = _uint(data, body, size)
+            if group_start is not None:
+                saw(group_start, group_start + group_duration)
+        pos = body + size
+    if scale <= 0:
+        return None
+    if declared is not None and math.isfinite(declared) and declared > 0:
+        return declared * scale / 1e9
+    if first_start is None or last_end is None:
+        return None
+    return (last_end - first_start) * scale / 1e9
+
+
+def _ogg_duration(data: bytes, budget: _Budget) -> float | None:
+    """Last granule position of the first stream: Opus at 48 kHz less pre-skip, or Vorbis."""
+    pos, end = 0, len(data)
+    serial: int | None = None
+    rate = pre_skip = 0
+    granule: int | None = None
+    while budget.take():
+        pos = data.find(b"OggS", pos)
+        if pos < 0 or pos + 27 > end:
+            break
+        segments = data[pos + 26]
+        body = pos + 27 + segments
+        if body > end:
+            break
+        page_end = body + sum(data[pos + 27 : body])
+        if page_end > end:
+            break  # a cut final page
+        page_serial = _uint(data, pos + 14, 4, "little")
+        if serial is None:
+            serial = page_serial
+            if data.startswith(b"OpusHead", body):
+                rate, pre_skip = 48_000, _uint(data, body + 10, 2, "little")
+            elif data.startswith(b"\x01vorbis", body):
+                rate = _uint(data, body + 12, 4, "little")
+            else:
+                return None
+        if page_serial == serial:
+            position = _uint(data, pos + 6, 8, "little")
+            if position != 2**64 - 1:  # -1: no packet ends on this page
+                granule = position
+        pos = page_end
+    if not rate or granule is None:
+        return None
+    return max(granule - pre_skip, 0) / rate
+
+
 def audio_too_large() -> AppError:
     return AppError(413, "AUDIO_TOO_LARGE", "Audio exceeds the 1 MB limit")
+
+
+def audio_too_long() -> AppError:
+    return AppError(400, "AUDIO_TOO_LONG", "Audio exceeds the 15 second limit", field="audio")
 
 
 def audio_invalid(message: str) -> AppError:
@@ -406,6 +750,11 @@ async def transcribe(
                 "audio must be webm, mp4, m4a, wav or ogg",
                 field="audio",
             )
+        # Unknown duration is accepted: such a clip is bounded by the 1 MB cap alone.
+        # Off the event loop: a hostile clip can cost a fraction of a second of parsing.
+        seconds = await asyncio.to_thread(audio_duration_seconds, data)
+        if seconds is not None and seconds > MAX_AUDIO_SECONDS + AUDIO_DURATION_TOLERANCE_SECONDS:
+            raise audio_too_long()
         if not get_settings().openai_api_key:
             raise AppError(503, "OPENAI_NOT_CONFIGURED", "Transcription is not configured")
         try:
