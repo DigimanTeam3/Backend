@@ -733,6 +733,17 @@ def test_fake_rpc_follows_the_sql_check_order_and_seats() -> None:
     assert {"companion_posts", "companion_members", "companion_requests"} <= set(COLUMNS)
 
 
+def test_service_maps_every_sql_raise_to_an_api_code() -> None:
+    from app.services.companions import RPC_ERRORS
+
+    assert set(RPC_ERRORS) == set(RPC_ERROR_ORDER)
+    assert RPC_ERRORS["POST_NOT_FOUND"][:2] == (404, "COMPANION_NOT_FOUND")
+    # Only the missing-post token is renamed on the wire; every other code is the token.
+    assert {token: api for token, (_, api, _) in RPC_ERRORS.items() if token != api} == {
+        "POST_NOT_FOUND": "COMPANION_NOT_FOUND"
+    }
+
+
 def test_fake_rpc_rejects_misspelled_parameters(fake: FakeSupabase) -> None:
     with pytest.raises(AssertionError):
         fake.rpc(ACCEPT_RPC, {"p_post_id": 1, "p_request_id": 1, "p_authorid": 1})
@@ -1128,7 +1139,7 @@ def test_create_rolls_back_post_when_author_seat_fails(
 def test_detail_requires_login_and_known_post(client: TestClient, fake: FakeSupabase) -> None:
     post_id = seed_post(fake, author=AUTHOR, meet_at=hours_from_now(5))
     assert_error(client.get(f"/api/companions/{post_id}"), 401, "UNAUTHORIZED")
-    assert_error(client.get("/api/companions/99999", headers=auth(B)), 404, "POST_NOT_FOUND")
+    assert_error(client.get("/api/companions/99999", headers=auth(B)), 404, "COMPANION_NOT_FOUND")
     assert_error(
         client.get("/api/companions/abc", headers=auth(B)), 400, "VALIDATION_ERROR", "postId"
     )
@@ -1172,7 +1183,7 @@ def test_request_requires_login(client: TestClient, fake: FakeSupabase) -> None:
 
 
 def test_request_unknown_post_is_404(client: TestClient) -> None:
-    assert_error(request_join(client, 99999, B), 404, "POST_NOT_FOUND")
+    assert_error(request_join(client, 99999, B), 404, "COMPANION_NOT_FOUND")
 
 
 def test_request_on_own_post_is_403(client: TestClient, fake: FakeSupabase) -> None:
@@ -1309,8 +1320,13 @@ def test_accept_by_non_author_is_403(client: TestClient, fake: FakeSupabase) -> 
     assert len(fake.tables["companion_members"]) == 1
 
 
-def test_accept_unknown_post_is_404(client: TestClient) -> None:
-    assert_error(accept(client, 99999, 1), 404, "POST_NOT_FOUND")
+def test_accept_unknown_post_is_404(client: TestClient, fake: FakeSupabase) -> None:
+    # No pre-check: the fake RPC raises the SQL token POST_NOT_FOUND, and the API answers
+    # with the frontend's code. The SQL token itself never reaches the client.
+    response = accept(client, 99999, 1)
+    assert_error(response, 404, "COMPANION_NOT_FOUND")
+    assert "POST_NOT_FOUND" not in response.text
+    assert len(fake.rpc_calls) == 1
 
 
 def test_accept_request_of_another_post_is_404(client: TestClient, fake: FakeSupabase) -> None:
@@ -1378,7 +1394,7 @@ def test_reject_errors(client: TestClient, fake: FakeSupabase) -> None:
     req_b = request_ok(client, post_id, B)
     foreign = request_ok(client, theirs, C)
 
-    assert_error(reject(client, 99999, req_b), 404, "POST_NOT_FOUND")
+    assert_error(reject(client, 99999, req_b), 404, "COMPANION_NOT_FOUND")
     assert_error(reject(client, post_id, req_b, user=C), 403, "NOT_AUTHOR")
     # Author check comes before the request lookup.
     assert_error(reject(client, post_id, 99999, user=C), 403, "NOT_AUTHOR")
@@ -1422,7 +1438,7 @@ def test_cancel_errors(client: TestClient, fake: FakeSupabase) -> None:
     accept(client, post_id, req_b)
     reject(client, post_id, req_c)
 
-    assert_error(cancel(client, 99999, B), 404, "POST_NOT_FOUND")
+    assert_error(cancel(client, 99999, B), 404, "COMPANION_NOT_FOUND")
     assert_error(cancel(client, post_id, D), 404, "REQUEST_NOT_FOUND")
     assert_error(cancel(client, post_id, B), 409, "REQUEST_NOT_PENDING")
     assert_error(cancel(client, post_id, C), 409, "REQUEST_NOT_PENDING")

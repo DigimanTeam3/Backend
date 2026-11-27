@@ -69,17 +69,25 @@ _RPC_PARAMS: dict[str, tuple[str, ...]] = {
     _ACCEPT: ("p_post_id", "p_request_id", "p_author_id"),
 }
 
-# DESIGN section 4 RAISE codes -> HTTP status (SPEC 4 companions table, 5.2, 5.3).
-_SPEC_RPC_ERRORS: dict[str, dict[str, int]] = {
-    _VERIFY: {"PARTICIPATION_NOT_FOUND": 404, "ALREADY_VERIFIED": 409},
-    _SUBMIT: {"MISSION_NOT_FOUND": 404, "NOT_VERIFIED": 403, "ALREADY_SUBMITTED": 409},
+# DESIGN section 4 RAISE codes -> (HTTP status, API error code) (SPEC 4 companions table,
+# 5.2, 5.3). The SQL token POST_NOT_FOUND reaches the client as COMPANION_NOT_FOUND.
+_SPEC_RPC_ERRORS: dict[str, dict[str, tuple[int, str]]] = {
+    _VERIFY: {
+        "PARTICIPATION_NOT_FOUND": (404, "PARTICIPATION_NOT_FOUND"),
+        "ALREADY_VERIFIED": (409, "ALREADY_VERIFIED"),
+    },
+    _SUBMIT: {
+        "MISSION_NOT_FOUND": (404, "MISSION_NOT_FOUND"),
+        "NOT_VERIFIED": (403, "NOT_VERIFIED"),
+        "ALREADY_SUBMITTED": (409, "ALREADY_SUBMITTED"),
+    },
     _ACCEPT: {
-        "POST_NOT_FOUND": 404,
-        "NOT_AUTHOR": 403,
-        "POST_CLOSED": 409,
-        "REQUEST_NOT_FOUND": 404,
-        "REQUEST_NOT_PENDING": 409,
-        "POST_FULL": 409,
+        "POST_NOT_FOUND": (404, "COMPANION_NOT_FOUND"),
+        "NOT_AUTHOR": (403, "NOT_AUTHOR"),
+        "POST_CLOSED": (409, "POST_CLOSED"),
+        "REQUEST_NOT_FOUND": (404, "REQUEST_NOT_FOUND"),
+        "REQUEST_NOT_PENDING": (409, "REQUEST_NOT_PENDING"),
+        "POST_FULL": (409, "POST_FULL"),
     },
 }
 
@@ -2323,25 +2331,28 @@ def test_accept_on_a_full_post_with_a_leftover_pending_request_is_post_full(
 
 
 _RPC_ERROR_CASES = [
-    pytest.param(rpc, code, status, id=f"{rpc.split('_')[0]}-{code}")
-    for rpc, codes in _SPEC_RPC_ERRORS.items()
-    for code, status in codes.items()
+    pytest.param(rpc, token, status, code, id=f"{rpc.split('_')[0]}-{token}")
+    for rpc, tokens in _SPEC_RPC_ERRORS.items()
+    for token, (status, code) in tokens.items()
 ]
 
 
-@pytest.mark.parametrize(("rpc", "code", "status"), _RPC_ERROR_CASES)
+@pytest.mark.parametrize(("rpc", "token", "status", "code"), _RPC_ERROR_CASES)
 def test_every_rpc_raise_code_maps_to_its_spec_error(
     rpc_fake: _FakeSupabase,
     rpc_api: TestClient,
     rpc_clock: _Clock,
     rpc: str,
-    code: str,
+    token: str,
     status: int,
+    code: str,
 ) -> None:
     url, payload = _arrange_rpc_route(rpc_fake, rpc)
-    rpc_fake.fail_next_rpc(rpc, _raise_exception(code))
+    rpc_fake.fail_next_rpc(rpc, _raise_exception(token))
     response = rpc_api.post(url, json=payload, headers=_bearer(_USER_A))
     _assert_error(response, status, code)
+    if token != code:
+        assert token not in response.text, "the SQL token leaked to the client"
     assert [call["name"] for call in rpc_fake.rpc_calls] == [rpc]
 
 
@@ -2408,7 +2419,7 @@ def test_submit_rpc_errors_from_real_state(
         ("not-author", 403, "NOT_AUTHOR"),
         ("meeting-passed", 409, "POST_CLOSED"),
         ("request-of-another-post", 404, "REQUEST_NOT_FOUND"),
-        ("unknown-post", 404, "POST_NOT_FOUND"),
+        ("unknown-post", 404, "COMPANION_NOT_FOUND"),
     ],
 )
 def test_accept_rpc_errors_from_real_state(

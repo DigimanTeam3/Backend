@@ -79,14 +79,16 @@ def has_contact_info(text: str) -> bool:
     return bool(URL_PATTERN.search(normalized) or PHONE_PATTERN.search(normalized))
 
 
-# Errors raised by the `accept_companion_request` RPC (`RAISE EXCEPTION '<CODE>'`).
-RPC_ERRORS: dict[str, tuple[int, str]] = {
-    "POST_NOT_FOUND": (404, "Companion post not found"),
-    "NOT_AUTHOR": (403, "Only the author can decide on requests"),
-    "POST_CLOSED": (409, "The meeting time has passed"),
-    "REQUEST_NOT_FOUND": (404, "Request not found"),
-    "REQUEST_NOT_PENDING": (409, "The request has already been decided"),
-    "POST_FULL": (409, "Every seat is taken"),
+# Errors raised by the `accept_companion_request` RPC (`RAISE EXCEPTION '<TOKEN>'`):
+# token -> (status, API code, message). The SQL token `POST_NOT_FOUND` stays as it is in
+# migration 0002; the client is told `COMPANION_NOT_FOUND`, the code its not-found screen reads.
+RPC_ERRORS: dict[str, tuple[int, str, str]] = {
+    "POST_NOT_FOUND": (404, "COMPANION_NOT_FOUND", "Companion post not found"),
+    "NOT_AUTHOR": (403, "NOT_AUTHOR", "Only the author can decide on requests"),
+    "POST_CLOSED": (409, "POST_CLOSED", "The meeting time has passed"),
+    "REQUEST_NOT_FOUND": (404, "REQUEST_NOT_FOUND", "Request not found"),
+    "REQUEST_NOT_PENDING": (409, "REQUEST_NOT_PENDING", "The request has already been decided"),
+    "POST_FULL": (409, "POST_FULL", "Every seat is taken"),
 }
 
 UNIQUE_VIOLATION = "23505"
@@ -126,7 +128,7 @@ def _get_event(db: Client, event_id: int) -> dict[str, Any]:
 def _get_post(db: Client, post_id: int) -> dict[str, Any]:
     rows = _select(db, "companion_posts", id=post_id)
     if not rows:
-        raise AppError(404, "POST_NOT_FOUND", "Companion post not found")
+        raise AppError(404, "COMPANION_NOT_FOUND", "Companion post not found")
     return rows[0]
 
 
@@ -452,8 +454,8 @@ def accept_request(
         code = exc.message or ""
         if code not in RPC_ERRORS:
             raise
-        status_code, message = RPC_ERRORS[code]
-        raise AppError(status_code, code, message) from exc
+        status_code, api_code, message = RPC_ERRORS[code]
+        raise AppError(status_code, api_code, message) from exc
 
     return _build_detail(db, post_id, author_id)
 
