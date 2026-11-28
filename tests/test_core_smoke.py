@@ -470,9 +470,65 @@ def test_seed_demo_twice_is_idempotent() -> None:
     assert all(m["required"] and m["event_id"] == event["id"] for m in missions)
 
 
+# Every step of run_seed that can reach the network.
+RUN_SEED_OFFLINE_FLAGS = ["--skip-seoul", "--skip-reservation", "--skip-popup", "--skip-translate"]
+
+
 def test_run_seed_without_supabase_exits_not_configured(capsys: pytest.CaptureFixture[str]) -> None:
-    assert run_seed.main(["--skip-seoul", "--skip-translate"]) == run_seed.EXIT_NOT_CONFIGURED
+    assert run_seed.main(RUN_SEED_OFFLINE_FLAGS) == run_seed.EXIT_NOT_CONFIGURED
     assert "SUPABASE" in capsys.readouterr().err
+    # Without the skip flags it stops at the same point, before any fetch.
+    assert run_seed.main([]) == run_seed.EXIT_NOT_CONFIGURED
+
+
+def test_run_seed_skip_flags_cover_every_network_step() -> None:
+    help_text = run_seed._build_parser().format_help()
+    skip_flags = set(re.findall(r"--skip-[a-z-]+", help_text))
+    assert skip_flags == set(RUN_SEED_OFFLINE_FLAGS)
+
+
+# --------------------------------------------------------------------------
+# Test isolation: no `.env`, no real Supabase client, no real network
+# --------------------------------------------------------------------------
+
+
+def test_settings_never_read_the_checkout_env_file() -> None:
+    from app.core.config import Settings
+
+    assert Settings.model_config["env_file"] is None
+    settings = get_settings()
+    assert settings.supabase_url == settings.supabase_service_role_key == ""
+    assert settings.seoul_open_api_key == settings.openai_api_key == ""
+    assert settings.line_channel_secret == ""
+
+
+def test_guard_refuses_a_real_supabase_client(
+    monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    from app.db.supabase import get_supabase, reset_supabase_client
+
+    monkeypatch.setenv("SUPABASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-only-not-a-key")
+    get_settings.cache_clear()
+    reset_supabase_client()
+    with pytest.raises(RuntimeError, match="real Supabase client"):
+        get_supabase()
+    assert network_guard.attempts == ["supabase.create_client"]
+    network_guard.attempts.clear()
+
+
+def test_guard_refuses_real_http_and_sockets(network_guard) -> None:
+    import socket
+
+    import httpx
+
+    with httpx.Client() as http, pytest.raises(httpx.ConnectError):
+        http.get("http://guard.invalid/")
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", 9), timeout=1)
+    assert network_guard.attempts[0] == "httpx GET http://guard.invalid"
+    assert network_guard.attempts[1].startswith("socket connect")
+    network_guard.attempts.clear()
 
 
 def test_translate_is_noop_without_openai_key() -> None:
