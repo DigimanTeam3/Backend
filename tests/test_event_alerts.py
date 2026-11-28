@@ -381,3 +381,83 @@ def test_existing_rows_are_found_across_id_chunks(
     events = [_event(db, n) for n in range(5)]
     assert _run(db, events, Recorder(), per_user=10).written == 5
     assert _run(db, events, Recorder(), per_user=10).written == 0
+
+
+# ---- row cap per user ------------------------------------------------------------
+def _thirty_events(db: _FakeSupabase) -> list[dict[str, Any]]:
+    # Start dates 12/01 .. 12/30, created in shuffled order so ids do not follow dates.
+    days = [(n * 7) % 30 + 1 for n in range(30)]
+    return [
+        _event(db, n, start_date=f"2026-12-{day:02d}T10:00:00+09:00",
+               end_date=f"2026-12-{day:02d}T20:00:00+09:00")
+        for n, day in enumerate(days)
+    ]  # fmt: skip
+
+
+def _capped(db: _FakeSupabase, events: list[dict[str, Any]], push: Any, *, dry_run: bool) -> Any:
+    return notify_events(
+        db,
+        events,
+        push=push,
+        frontend_base_url=BASE,
+        max_per_user=50,
+        max_per_run=50,
+        max_rows_per_user=20,
+        dry_run=dry_run,
+    )
+
+
+def test_row_cap_writes_the_soonest_events_and_skips_the_rest(db: _FakeSupabase) -> None:
+    user = _user(db, "U1")
+    _condition(db, user)
+    events = _thirty_events(db)
+    push = Recorder()
+
+    counts = _capped(db, events, push, dry_run=False)
+
+    assert counts.as_dict() == {
+        "matched": 30, "written": 20, "pushed": 20, "skipped": 10, "failed": 0,
+    }  # fmt: skip
+    soonest = sorted(events, key=lambda e: (e["start_date"], e["id"]))[:20]
+    assert {row["event_id"] for row in db.rows("notifications")} == {e["id"] for e in soonest}
+
+
+def test_row_cap_breaks_a_start_date_tie_by_the_lower_id(db: _FakeSupabase) -> None:
+    _condition(db, _user(db, "U1"))
+    same = {"start_date": "2026-12-01T10:00:00+09:00", "end_date": "2026-12-01T20:00:00+09:00"}
+    events = [_event(db, n, **same) for n in range(3)]
+    counts = notify_events(
+        db, events, push=None, frontend_base_url=BASE, max_per_user=3, max_per_run=50,
+        max_rows_per_user=2,
+    )  # fmt: skip
+    assert counts.written == 2
+    assert sorted(r["event_id"] for r in db.rows("notifications")) == [
+        events[0]["id"],
+        events[1]["id"],
+    ]
+
+
+def test_row_cap_dry_run_reports_the_same_numbers(db: _FakeSupabase) -> None:
+    _condition(db, _user(db, "U1"))
+    counts = _capped(db, _thirty_events(db), Recorder(), dry_run=True)
+    assert (counts.matched, counts.written, counts.skipped) == (30, 20, 10)
+    assert db.rows("notifications") == []
+
+
+def test_row_cap_is_per_user_not_per_condition(db: _FakeSupabase) -> None:
+    one = _user(db, "U1")
+    _condition(db, one, category="festival")  # two conditions of one user: one cap
+    _condition(db, one, area="mapo-seodaemun")
+    two = _user(db, "U2")
+    _condition(db, two)
+    events = _thirty_events(db)
+
+    counts = _capped(db, events, Recorder(), dry_run=False)
+
+    assert len(db.rows("notifications", user_id=one)) == 20
+    assert len(db.rows("notifications", user_id=two)) == 20
+    assert (counts.matched, counts.written, counts.skipped) == (60, 40, 20)
+
+
+def test_row_cap_setting_defaults_to_20() -> None:
+    assert get_settings().alert_max_rows_per_user == 20

@@ -38,6 +38,7 @@ def notify_since(
         frontend_base_url=settings.frontend_base_url,
         max_per_user=settings.alert_max_per_user,
         max_per_run=settings.alert_max_per_run,
+        max_rows_per_user=settings.alert_max_rows_per_user,
         dry_run=dry_run,
     )
 

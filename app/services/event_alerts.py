@@ -9,7 +9,7 @@ and per-run limits. A failed push is logged (without the token) and counted.
 
 import logging
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from app.core.time import as_utc, parse_datetime, to_kst
@@ -205,6 +205,16 @@ def _push(push: Pusher, to: str, text: str, notification_id: Any, counts: AlertC
 
 
 # ---- the run ------------------------------------------------------------------
+_LAST = datetime.max.replace(tzinfo=UTC)
+
+
+def _soonest_first(event: dict[str, Any]) -> tuple[datetime, int]:
+    """Sort key: earliest start date first, then lowest id. No start date sorts last."""
+    value = event.get("start_date")
+    start = as_utc(parse_datetime(str(value))) if value else _LAST
+    return (start, int(event["id"]))
+
+
 def notify_events(
     client: Any,
     events: list[dict[str, Any]],
@@ -213,12 +223,17 @@ def notify_events(
     frontend_base_url: str,
     max_per_user: int,
     max_per_run: int,
+    max_rows_per_user: int = 20,
     dry_run: bool = False,
 ) -> AlertCounts:
     """Match, write rows and push. With `dry_run` nothing is written or sent.
 
+    At most `max_rows_per_user` new rows per user: the events that start soonest
+    (earliest start date, then lowest id) win, the rest are counted as skipped. The push
+    limits apply after.
     `push` is None when no token is configured: rows are written, pushes are skipped.
-    `skipped` counts new rows that got no push (guest, limit reached, no token).
+    `skipped` counts matches over the row cap and new rows that got no push (guest,
+    a push limit reached, no token). A dry run reports the row cap only.
     """
     counts = AlertCounts()
     if not events:
@@ -238,6 +253,17 @@ def notify_events(
 
     existing = _existing_pairs(client, sorted({key[1] for key in matches}))
     fresh = [(key, value) for key, value in matches.items() if key not in existing]
+    fresh.sort(key=lambda item: _soonest_first(item[1][1]))
+    rows_per_user: dict[Any, int] = {}
+    kept = []
+    for item in fresh:
+        user_id = item[0][0]
+        if rows_per_user.get(user_id, 0) >= max_rows_per_user:
+            counts.skipped += 1
+            continue
+        rows_per_user[user_id] = rows_per_user.get(user_id, 0) + 1
+        kept.append(item)
+    fresh = kept
     if dry_run:
         counts.written = len(fresh)
         return counts

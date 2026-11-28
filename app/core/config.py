@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     frontend_base_url: str = "https://digiman-frontend.vercel.app"
     alert_max_per_user: int = 3
     alert_max_per_run: int = 50
+    alert_max_rows_per_user: int = 20  # notification rows per user per run, soonest start first
 
     # Check-in tuning
     default_verification_radius_m: int = 300

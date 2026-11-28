@@ -142,6 +142,7 @@ class EventListQuery:
     bbox: tuple[float, float, float, float] | None = None  # minLng, minLat, maxLng, maxLat
     page: int = 1
     size: int = DEFAULT_PAGE_SIZE
+    free_only: bool = False  # concierge only; `GET /api/events` never sets it
 
 
 @dataclass(frozen=True)
@@ -342,6 +343,8 @@ def _apply_list_filters(query: Any, params: EventListQuery, now: datetime) -> An
         query = query.eq("category", params.category)
     if params.area:
         query = query.eq("area", params.area)
+    if params.free_only:
+        query = query.eq("is_free", True)
     if params.keyword:
         kw = params.keyword
         query = query.or_(
