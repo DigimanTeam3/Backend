@@ -1,0 +1,128 @@
+{
+  "version": "2026-11-29",
+  "origin": "PM mission table (table.tsv, 2026-11-28); Japanese texts and methods added by the backend",
+  "missions": [
+    {
+      "key": "m1",
+      "number": 1,
+      "title": "📸 오늘의 한 장",
+      "description": "행사에서 가장 마음에 드는 장면을 사진으로 찍기",
+      "title_ja": "📸 今日の一枚",
+      "description_ja": "イベントでいちばん心に残ったシーンを写真に撮ろう！",
+      "verification_method": "photo",
+      "fits": [
+        "all"
+      ]
+    },
+    {
+      "key": "m2",
+      "number": 2,
+      "title": "✍️ 한 줄 감상",
+      "description": "오늘 행사에서 느낀 점을 한 문장으로 남기기",
+      "title_ja": "✍️ ひとこと感想",
+      "description_ja": "今日のイベントで感じたことを一文で残そう！",
+      "verification_method": "text",
+      "fits": [
+        "all"
+      ]
+    },
+    {
+      "key": "m3",
+      "number": 3,
+      "title": "👀 마음에 든 작품",
+      "description": "가장 마음에 든 작품/전시/공간을 찍고 이유 남기기",
+      "title_ja": "👀 お気に入りの作品",
+      "description_ja": "いちばん気に入った作品・展示・空間を撮って、理由も残そう！",
+      "verification_method": "photo",
+      "fits": [
+        "exhibition"
+      ]
+    },
+    {
+      "key": "m4",
+      "number": 4,
+      "title": "🎤 오늘의 하이라이트",
+      "description": "가장 인상 깊었던 공연 장면을 사진으로 남기기",
+      "title_ja": "🎤 今日のハイライト",
+      "description_ja": "いちばん印象に残った公演のシーンを写真に残そう！",
+      "verification_method": "photo",
+      "fits": [
+        "performance"
+      ]
+    },
+    {
+      "key": "m5",
+      "number": 5,
+      "title": "🎨 나만의 포토스팟",
+      "description": "행사장에서 가장 예쁜 장소를 찾아 사진 찍기",
+      "title_ja": "🎨 わたしのフォトスポット",
+      "description_ja": "会場でいちばんきれいな場所を見つけて写真を撮ろう！",
+      "verification_method": "photo",
+      "fits": [
+        "festival",
+        "popup"
+      ]
+    },
+    {
+      "key": "m6",
+      "number": 6,
+      "title": "⭐ 추천하고 싶은 것",
+      "description": "가장 추천하고 싶은 콘텐츠 하나를 선택하고 이유 남기기",
+      "title_ja": "⭐ おすすめしたいもの",
+      "description_ja": "いちばんおすすめしたいコンテンツをひとつ選んで、理由を残そう！",
+      "verification_method": "text",
+      "fits": [
+        "all"
+      ]
+    },
+    {
+      "key": "m7",
+      "number": 7,
+      "title": "🛍️ 새로운 발견",
+      "description": "오늘 처음 알게 된 상품·콘텐츠·프로그램을 사진으로 남기기",
+      "title_ja": "🛍️ 新しい発見",
+      "description_ja": "今日はじめて知った商品・コンテンツ・プログラムを写真に残そう！",
+      "verification_method": "photo",
+      "fits": [
+        "festival",
+        "popup"
+      ]
+    },
+    {
+      "key": "m8",
+      "number": 8,
+      "title": "👫 함께 남기기",
+      "description": "동행자와 행사에서 찍은 인증 사진 남기기",
+      "title_ja": "👫 いっしょに残そう",
+      "description_ja": "同行者といっしょにイベントで撮った記念写真を残そう！",
+      "verification_method": "photo",
+      "fits": [
+        "all"
+      ]
+    },
+    {
+      "key": "m9",
+      "number": 9,
+      "title": "💬 한 단어로 표현하기",
+      "description": "오늘의 경험을 한 단어로 표현하고 이유 남기기",
+      "title_ja": "💬 ひとつの言葉で表そう",
+      "description_ja": "今日の体験をひとつの言葉で表して、理由も残そう！",
+      "verification_method": "text",
+      "fits": [
+        "all"
+      ]
+    },
+    {
+      "key": "m10",
+      "number": 10,
+      "title": "🇰🇷 한국에서의 새로운 경험",
+      "description": "오늘 경험이 이전과 어떻게 달랐는지 한 줄로 남기기",
+      "title_ja": "🇰🇷 韓国での新しい体験",
+      "description_ja": "今日の体験がこれまでとどう違ったか、一行で残そう！",
+      "verification_method": "text",
+      "fits": [
+        "all"
+      ]
+    }
+  ]
+}
