@@ -917,23 +917,56 @@ _KEYWORD_RUN_RE = re.compile(r"[ァ-ヺー]{2,}|[一-鿿々]{2,}|[가-힣]{2,}|[
 
 # Words for "free of charge". They set the free filter and are never searched as keywords.
 # フリー and ただ are left out: フリーマーケット and ただいま are not about price.
-_FREE_WORDS: tuple[str, ...] = ("入場無料", "無料", "無償", "タダ", "0円", "０円", "무료", "공짜")
-_FREE_LATIN_RE = re.compile(r"(?<![A-Za-z])free(?![A-Za-z])", re.IGNORECASE)
+_FREE_WORDS: tuple[str, ...] = ("入場無料", "無料", "無償", "タダ", "공짜")
+_FREE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![0-9０-９,，.．])[0０]円"),  # 0円, never the end of 100円 or 1,000円
+    re.compile(r"무료(?![하한해했함])"),  # 무료하다 / 무료한 means "bored"
+    re.compile(r"(?<![A-Za-z-])free(?![A-Za-z-])", re.IGNORECASE),  # not barrier-free
+)
+_KO_BORED_RE = re.compile(r"무료[하한해했함][가-힣]*")
+# Price does not matter, or "free" is negated: the free word is removed, no filter is set.
+_PRICE_INDIFFERENT_RE = re.compile(
+    "有料|問わず|不問|じゃなくても|でなくても|じゃなくていい|でなくていい"
+    "|유료|아니어도|아니라도|아니여도|상관없|상관 없|관계없"
+)
+_PAID_RE = re.compile("有料|유료")
 
 
 def _strip_free(text: str) -> tuple[bool, str]:
-    """Whether `text` asks for free events, and `text` with those words blanked."""
+    """Whether `text` holds a word for "free of charge", and `text` with it blanked.
+
+    무료하다 forms ("bored") are blanked too, but do not count as a free word.
+    """
+    text = _KO_BORED_RE.sub(" ", text)
     found = False
     for word in _FREE_WORDS:
         if word in text:
             found = True
             text = text.replace(word, " ")
-    text, count = _FREE_LATIN_RE.subn(" ", text)
-    return found or count > 0, text
+    for pattern in _FREE_PATTERNS:
+        text, count = pattern.subn(" ", text)
+        found = found or count > 0
+    return found, text
 
 
 def free_requested(text: str) -> bool:
-    return _strip_free(text)[0]
+    """True when `text` asks for free events only (not "free or paid", not negated)."""
+    return _strip_free(text)[0] and not _PRICE_INDIFFERENT_RE.search(text)
+
+
+def _price_released(text: str) -> bool:
+    """True when `text` says price does not matter, lifting a free request made earlier."""
+    mentions_price = _strip_free(text)[0] or bool(_PAID_RE.search(text))
+    return mentions_price and bool(_PRICE_INDIFFERENT_RE.search(text))
+
+
+def _wants_free(text: str, history: list[ChatTurn]) -> bool:
+    """Free filter for this turn: asked now, or asked in an earlier user turn and not
+    lifted now (so it survives a clarifying question)."""
+    if free_requested(text):
+        return True
+    earlier = any(free_requested(turn.content) for turn in history if turn.role == "user")
+    return earlier and not _price_released(text)
 
 
 def split_free_keywords(keywords: list[str]) -> tuple[bool, list[str]]:
@@ -1202,15 +1235,14 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     text, history = payload.text, payload.history
 
     filters: ConciergeFilters | None = None
-    free_only = free_requested(text)
+    free_only = _wants_free(text, history)
     try:
         extracted = await _within_budget(lambda: request_extraction(text, history, today), deadline)
         extracted = ExtractedConditions.model_validate(extracted, from_attributes=True)
         filters = normalize_extraction(extracted)
-        # A free word is the free filter, never a keyword (the model may add it, or its
-        # Korean translation, to the keywords).
-        free_in_keywords, keywords = split_free_keywords(filters.keywords)
-        free_only = free_only or free_in_keywords
+        # A free word is never a keyword (the model may add it, or its Korean translation).
+        # Whether the filter applies is decided from the user's own words (`_wants_free`).
+        _, keywords = split_free_keywords(filters.keywords)
         keywords = drop_redundant_keywords(keywords, filters.category)
         if keywords != filters.keywords:
             filters = filters.model_copy(update={"keywords": keywords})
