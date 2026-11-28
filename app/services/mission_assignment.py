@@ -8,6 +8,7 @@ any mission are never touched. The API never calls this; only `pipelines.assign_
 
 import json
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,8 @@ INSTRUCTIONS = {
 DESCRIPTION_LIMIT = 300
 EVENT_COLUMNS = "id,source,category,title,venue_name,area,region,description"
 PAGE_SIZE = 1000
+MAX_DECISION_FAILURES = 3  # consecutive failed requests, then the rule answers the rest
+KINDS = (*CATEGORY_KINDS, "popup", "other")
 _TEXT_FIELDS = ("title", "description", "title_ja", "description_ja")
 
 
@@ -76,6 +79,7 @@ class Assignment:
     kind: str
     photo: Choice
     text: Choice
+    request_failed: bool = False
 
 
 @dataclass
@@ -99,6 +103,7 @@ class AssignmentRun:
     assignments: list[Assignment]
     skipped_ids: list[Any]
     per_key: dict[str, int]
+    model_stopped: bool = False
 
 
 Decider = Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]]
@@ -147,6 +152,10 @@ def load_catalog(path: Path | None = None) -> list[CatalogMission]:
     for method in METHODS:
         if not any(m.verification_method == method for m in missions):
             raise CatalogError(f"no {method} mission in the catalog")
+    for kind in KINDS:  # the rule needs a candidate of each method for every kind
+        for method, options in candidates(missions, kind).items():
+            if not options:
+                raise CatalogError(f"no {method} candidate for {kind} events")
     return missions
 
 
@@ -218,60 +227,86 @@ def make_decider(
     return decide
 
 
-def _probabilities(answer: dict[str, Any]) -> dict[str, float]:
-    found: dict[str, float] = {}
-    for item in answer.get("probabilities") or []:
-        if isinstance(item, dict) and "value" in item and "probability" in item:
-            found[str(item["value"])] = float(item["probability"])
-    return found
+def _number(value: Any) -> float | None:
+    """A finite number (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
-def choose(catalog: list[CatalogMission], event: dict[str, Any], decider: Decider) -> Assignment:
-    """One decision request with two questions; each question falls back to the rule alone."""
+def _model_choice(answer: Any, allowed: set[str]) -> Choice | None:
+    """The model's choice when every part of the answer has the expected shape, else None."""
+    if not isinstance(answer, dict):
+        return None
+    key = answer.get("choice")
+    if not isinstance(key, str) or key not in allowed:
+        return None
+    raw = answer.get("probabilities")
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list):
+        return None
+    probabilities: dict[str, float] = {}
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("value"), str):
+            return None
+        probability = _number(item.get("probability"))
+        if probability is None:
+            return None
+        probabilities[item["value"]] = probability
+    confidence = answer.get("confidence")
+    if confidence is not None and _number(confidence) is None:
+        return None
+    return Choice(key, "model", probabilities, _number(confidence))
+
+
+def choose(
+    catalog: list[CatalogMission], event: dict[str, Any], decider: Decider | None
+) -> Assignment:
+    """One decision request with two questions; each question falls back to the rule alone.
+
+    With `decider=None` the rule answers both without a request. A strange answer ends in
+    the rule for that question; it never raises.
+    """
     kind = event_kind(event)
     options = candidates(catalog, kind)
-    answers: dict[str, dict[str, Any]] = {}
-    try:
-        for answer in decider(event_input(event, kind), questions_for(options)):
-            if isinstance(answer, dict) and isinstance(answer.get("name"), str):
-                answers[answer["name"]] = answer
-    except Exception as exc:  # the rule answers; never stop the run, never log the body
-        logger.warning("decision failed for event %s: %s", event.get("id"), type(exc).__name__)
+    answers: dict[str, Any] = {}
+    failed = False
+    if decider is not None:
+        try:
+            for answer in decider(event_input(event, kind), questions_for(options)):
+                if isinstance(answer, dict) and isinstance(answer.get("name"), str):
+                    answers[answer["name"]] = answer
+        except Exception as exc:  # the rule answers; never stop the run, never log the body
+            failed = True
+            logger.warning("decision failed for event %s: %s", event.get("id"), type(exc).__name__)
 
     chosen: dict[str, Choice] = {}
     for method in METHODS:
         allowed = {m.key for m in options[method]}
-        answer = answers.get(method) or {}
-        key = answer.get("choice")
-        if key in allowed:
-            confidence = answer.get("confidence")
-            chosen[method] = Choice(
-                key,
-                "model",
-                _probabilities(answer),
-                float(confidence) if isinstance(confidence, int | float) else None,
-            )
-        else:
-            chosen[method] = Choice(rule_choice(options[method]), "rule")
-    return Assignment(event.get("id"), kind, chosen["photo"], chosen["text"])
+        try:
+            model = _model_choice(answers.get(method), allowed)
+        except Exception:  # belt and braces: any odd shape still ends in the rule
+            model = None
+        chosen[method] = model or Choice(rule_choice(options[method]), "rule")
+    return Assignment(event.get("id"), kind, chosen["photo"], chosen["text"], failed)
 
 
 # ---- database ---------------------------------------------------------------------------
 def _read_all(client: Any, table: str, columns: str) -> list[dict[str, Any]]:
+    """Every row, paged by key: correct even when the server's row cap is below PAGE_SIZE."""
     rows: list[dict[str, Any]] = []
-    start = 0
-    while True:  # PostgREST caps one response (1000 rows by default)
-        page = (
-            client.table(table)
-            .select(columns)
-            .order("id")
-            .range(start, start + PAGE_SIZE - 1)
-            .execute()
-        ).data or []
-        rows.extend(page)
-        if len(page) < PAGE_SIZE:
+    last_id = None
+    while True:
+        query = client.table(table).select(columns).order("id").limit(PAGE_SIZE)
+        if last_id is not None:
+            query = query.gt("id", last_id)
+        page = query.execute().data or []
+        if not page:
             return rows
-        start += PAGE_SIZE
+        rows.extend(page)
+        last_id = page[-1]["id"]
 
 
 def mission_rows(catalog: list[CatalogMission], assignment: Assignment) -> list[dict[str, Any]]:
@@ -322,8 +357,15 @@ def assign_missions(
 
     per_key = {m.key: 0 for m in catalog}
     assignments: list[Assignment] = []
+    failures = 0
+    active: Decider | None = decider
     for event in targets:
-        assignment = choose(catalog, event, decider)
+        assignment = choose(catalog, event, active)
+        if active is not None:
+            failures = failures + 1 if assignment.request_failed else 0
+            if failures >= MAX_DECISION_FAILURES:  # a hung server would cost a timeout per event
+                logger.warning("decision model stopped after %d consecutive failures", failures)
+                active = None
         if not dry_run:  # both rows in one request: an event never ends up with one mission
             client.table("missions").insert(mission_rows(catalog, assignment)).execute()
         assignments.append(assignment)
@@ -334,4 +376,4 @@ def assign_missions(
                 counts.by_model += 1
             else:
                 counts.by_rule += 1
-    return AssignmentRun(counts, assignments, skipped, per_key)
+    return AssignmentRun(counts, assignments, skipped, per_key, model_stopped=active is None)
