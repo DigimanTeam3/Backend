@@ -26,6 +26,7 @@ import httpx
 
 from app.core.mapping import SEOUL_GU_TO_AREA, EventCategory, map_seoul_area
 from app.core.time import KST, now_kst
+from app.core.urls import http_url
 from pipelines import seoul_ingest
 from pipelines.seoul_ingest import UNKNOWN_VENUE, _fit, _iso, _text
 
@@ -52,10 +53,7 @@ POPUP_CATEGORY_TO_CATEGORY: dict[str, EventCategory] = {
 DEFAULT_POPUP_CATEGORY: EventCategory = "exhibition"
 
 # Pop-ups are free to enter (owner's decision, 2026-11-28 16:08 KST), so rows are stored
-# with `is_free=true` and no fee text. These texts are used by `tour_ingest`, whose list
-# gives no price.
-FEE_UNKNOWN = "요금은 공식 안내를 확인하세요"
-FEE_UNKNOWN_JA = "料金は公式案内をご確認ください"
+# with `is_free=true` and no fee text.
 
 _GU_IN_ADDRESS = re.compile(r"(\S+구)(?=\s|$)")
 
@@ -74,11 +72,6 @@ def _parse_date(value: Any) -> datetime | None:
         return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=KST)
     except ValueError:
         return None
-
-
-def _http_url(value: Any) -> str | None:
-    text = value.strip() if isinstance(value, str) else ""
-    return text if re.match(r"https?://", text) else None
 
 
 def district(address: str) -> str:
@@ -150,9 +143,9 @@ def parse_record(
         "description": "",
         "lat": lat,
         "lng": lng,
-        "image_url": _http_url(record.get("imageUrl")),
+        "image_url": http_url(record.get("imageUrl")),
         "organizer": _fit("organizer", _text(record, "brandName")),
-        "official_url": _http_url(source.get("url")),
+        "official_url": http_url(source.get("url")),
         "source_data": dict(record),
         "synced_at": stamp,
         "updated_at": stamp,

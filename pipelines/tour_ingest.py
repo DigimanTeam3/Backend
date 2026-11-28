@@ -29,7 +29,6 @@ import httpx
 from app.core.mapping import map_seoul_area
 from app.core.time import KST, now_kst
 from pipelines import seoul_ingest
-from pipelines.popup_ingest import FEE_UNKNOWN, FEE_UNKNOWN_JA
 from pipelines.seoul_ingest import UNKNOWN_VENUE, _fit, _iso, _text
 
 SOURCE = "kto_tour"
@@ -43,7 +42,8 @@ MAX_PAGES = 20
 HTTP_TIMEOUT_SECONDS = 30.0
 OK_CODE = "0000"
 
-# The list gives no price, so the row does not claim to be free (as for pop-ups).
+# The list gives no price. Festivals are stored as free with no fee text, as pop-ups are
+# (owner's decision, 2026-11-28 16:44 KST): `is_free=false` made the frontend print "paid".
 
 # Legal-dong district codes in Seoul (`lDongSignguCd`, last 3 digits of the 5-digit code).
 SEOUL_SIGNGU_TO_GU: dict[str, str] = {
@@ -202,9 +202,9 @@ def parse_item(item: Mapping[str, Any], *, now: datetime | None = None) -> dict[
         "address": _fit("address", address_ja),
         "address_ja": address_ja or None,
         "hours": None,
-        "is_free": False,
-        "fee": FEE_UNKNOWN,
-        "fee_ja": FEE_UNKNOWN_JA,
+        "is_free": True,
+        "fee": None,
+        "fee_ja": None,
         "how_to_join": f"문의: {tel}" if tel else None,
         "how_to_join_ja": f"お問い合わせ: {tel}" if tel else None,
         "description": "",

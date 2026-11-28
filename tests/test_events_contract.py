@@ -2046,3 +2046,53 @@ def test_origin_keys_carry_the_stored_values(
     assert detail["officialUrl"] == "https://popply.co.kr/popup/6551"
     assert detail["organizer"] == "상수리나무 아래"
     assert (detail["source"], detail["rawCategory"]) == ("popup_map_kr", "팝업/뷰티")
+
+
+# --------------------------------------------------------------------------
+# officialUrl is served only for http(s) addresses
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://popply.co.kr/popup/6551", "https://popply.co.kr/popup/6551"),
+        ("http://example.org/x?a=1", "http://example.org/x?a=1"),
+        ("HTTPS://Example.org/A", "HTTPS://Example.org/A"),
+        ("  https://example.org/a  ", "https://example.org/a"),
+        ("javascript:alert(1)", None),
+        (" JavaScript:alert(document.cookie)", None),
+        ("data:text/html,<script>alert(1)</script>", None),
+        ("//example.org/path", None),
+        ("/path/only", None),
+        ("example.org/no-scheme", None),
+        ("https:///no-host", None),
+        ("ftp://example.org/file", None),
+        ("http://[::1", None),  # invalid IPv6 literal
+        ("", None),
+        ("   ", None),
+        (None, None),
+        (123, None),
+    ],
+)
+def test_http_url_keeps_only_http_and_https(value: Any, expected: str | None) -> None:
+    from app.core.urls import http_url
+
+    assert http_url(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "served"),
+    [
+        ("javascript:alert(1)", None),
+        ("data:text/html,x", None),
+        ("https://yeyak.seoul.go.kr/web/x", "https://yeyak.seoul.go.kr/web/x"),
+    ],
+)
+def test_detail_serves_official_url_only_for_http_addresses(
+    client: TestClient, fake_db: _FakeSupabase, now: datetime, stored: str, served: str | None
+) -> None:
+    fake_db.tables["events"].append(_event(9, now, official_url=stored))
+    body = client.get("/api/events/9").json()
+    assert body["officialUrl"] == served
+    assert set(body) == DETAIL_KEYS

@@ -27,6 +27,7 @@ from typing import Any
 
 from app.core.mapping import SEOUL_GU_TO_AREA, EventCategory, map_seoul_area
 from app.core.time import now_kst
+from app.core.urls import http_url
 from pipelines import seoul_ingest
 from pipelines.seoul_ingest import UNKNOWN_VENUE, _fit, _iso, _parse_dt, _text
 
@@ -151,7 +152,7 @@ def parse_row(row: Mapping[str, Any], *, now: datetime | None = None) -> dict[st
         "lng": lng,
         "image_url": _text(row, "IMGURL") or None,
         "organizer": "",
-        "official_url": _text(row, "SVCURL") or None,
+        "official_url": http_url(row.get("SVCURL")),
         "source_data": source_data,
         "synced_at": stamp,
         "updated_at": stamp,
