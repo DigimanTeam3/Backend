@@ -1075,14 +1075,33 @@ def relative_date_range(text: str, today: date) -> tuple[date, date] | None:
     return None
 
 
-def with_relative_dates(filters: ConciergeFilters, text: str, today: date) -> ConciergeFilters:
-    """Model path: a relative date word in the user's text replaces the model's dates."""
-    found = relative_date_range(text, today)
-    if found is None:
-        return filters
-    return filters.model_copy(
-        update={"date_from": found[0].isoformat(), "date_to": found[1].isoformat()}
-    )
+# An explicit date: 12月5日, 5日, 12월 5일, 12/5, 12-05 (also inside 2026-12-05), in
+# half- or full-width digits.
+_EXPLICIT_DATE_RE = re.compile(
+    r"[0-9０-９]{1,4}\s*(?:月|日|월|일)|[0-9０-９]{1,2}\s*[/／\-－]\s*[0-9０-９]{1,2}"
+)
+
+
+def with_relative_dates(
+    filters: ConciergeFilters, text: str, history: list[ChatTurn], today: date
+) -> ConciergeFilters:
+    """Model path: a relative date word in the user's words replaces the model's dates.
+
+    User messages are read from the newest (the current text) back. The first with a
+    relative date word gives the dates; a newer one with an explicit date stops the walk
+    and keeps the model's dates (やっぱり12月5日 after 今週末). Assistant turns are ignored,
+    so the dates survive a clarifying question.
+    """
+    users = [turn.content for turn in history if turn.role == "user"]
+    for message in [text, *reversed(users)]:
+        found = relative_date_range(message, today)
+        if found is not None:
+            return filters.model_copy(
+                update={"date_from": found[0].isoformat(), "date_to": found[1].isoformat()}
+            )
+        if _EXPLICIT_DATE_RE.search(message):
+            return filters
+    return filters
 
 
 def fallback_filters(text: str, today: date) -> ConciergeFilters:
@@ -1269,7 +1288,7 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     try:
         extracted = await _within_budget(lambda: request_extraction(text, history, today), deadline)
         extracted = ExtractedConditions.model_validate(extracted, from_attributes=True)
-        filters = with_relative_dates(normalize_extraction(extracted), text, today)
+        filters = with_relative_dates(normalize_extraction(extracted), text, history, today)
         # A free word is never a keyword (the model may add it, or its Korean translation).
         # Whether the filter applies is decided from the user's own words (`_wants_free`).
         _, keywords = split_free_keywords(filters.keywords)

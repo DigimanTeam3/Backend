@@ -4587,6 +4587,7 @@ def _ask_on(
     monkeypatch: pytest.MonkeyPatch,
     day: date,
     text: str,
+    history: list[dict[str, str]] | None = None,
     **extracted: Any,
 ) -> dict[str, Any]:
     """`POST /messages` on `day` (KST) with the model faked to return `extracted`."""
@@ -4595,7 +4596,7 @@ def _ask_on(
     )
     _patch_seam(monkeypatch, "request_extraction", returns=_extracted(**extracted))
     _patch_seam(monkeypatch, "request_recommendation", raises=TimeoutError())
-    response = _ask(client, text)
+    response = _ask(client, text, history)
     assert response.status_code == 200, response.text
     return response.json()["filters"]
 
@@ -4688,3 +4689,92 @@ def test_model_path_and_fallback_give_the_same_relative_dates(
     expected = (rule[0].isoformat(), rule[1].isoformat()) if rule else (None, None)
     assert (fallback.date_from, fallback.date_to) == expected
     assert _dates(model) == expected
+
+
+def _turns(*pairs: tuple[str, str]) -> list[dict[str, str]]:
+    return [{"role": role, "content": content} for role, content in pairs]
+
+
+@pytest.mark.parametrize(
+    ("first", "question", "answer"),
+    [
+        ("今週末、フェスに行きたい", "どのエリアがいいですか？", "新村"),
+        ("이번 주말 축제 가고 싶어", "어느 지역이 좋으세요?", "신촌"),
+    ],
+    ids=["ja", "ko"],
+)
+def test_relative_date_survives_a_clarifying_question(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    first: str,
+    question: str,
+    answer: str,
+) -> None:
+    history = _turns(("user", first), ("assistant", question))
+    filters = _ask_on(client, monkeypatch, _SUN, answer, history, area="mapo-seodaemun", **_WRONG)
+    assert _dates(filters) == ("2026-11-29", "2026-11-29")
+    assert filters["area"] == "mapo-seodaemun"
+
+
+def test_relative_date_two_user_turns_back(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    history = _turns(
+        ("user", "来週、展示を見たい"),
+        ("assistant", "どのエリアがいいですか？"),
+        ("user", "新村"),
+        ("assistant", "一人ですか？"),
+    )
+    filters = _ask_on(client, monkeypatch, _SUN, "友達と", history, **_WRONG)
+    assert _dates(filters) == ("2026-11-30", "2026-12-06")
+
+
+def test_newest_relative_word_wins_over_an_older_one(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    history = _turns(("user", "来週の展示"), ("assistant", "エリアは？"), ("user", "やっぱり明日"))
+    filters = _ask_on(client, monkeypatch, _SUN, "新村", history, **_WRONG)
+    assert _dates(filters) == ("2026-11-30", "2026-11-30")
+
+
+@pytest.mark.parametrize(
+    "later", ["やっぱり12月5日", "12월 5일로 할게", "12/5にする", "2026-12-05で"]
+)
+def test_explicit_date_after_a_relative_word_keeps_the_model_dates(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    later: str,
+) -> None:
+    model = {"dateFrom": "2026-12-05", "dateTo": "2026-12-05"}
+    history = _turns(
+        ("user", "今週末、フェスに行きたい"), ("assistant", "どのエリアがいいですか？")
+    )
+    # the explicit date in the current text
+    filters = _ask_on(client, monkeypatch, _SUN, later, history, **model)
+    assert _dates(filters) == ("2026-12-05", "2026-12-05")
+    # the explicit date one user turn back, then a message with no date word
+    history += _turns(("user", later), ("assistant", "エリアは？"))
+    filters = _ask_on(client, monkeypatch, _SUN, "新村", history, **model)
+    assert _dates(filters) == ("2026-12-05", "2026-12-05")
+
+
+def test_history_without_date_words_keeps_the_model_dates(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    history = _turns(("user", "フェスに行きたい"), ("assistant", "どのエリアがいいですか？"))
+    filters = _ask_on(client, monkeypatch, _SUN, "新村", history, **_WRONG)
+    assert _dates(filters) == ("2026-12-03", "2026-12-04")
+    filters = _ask_on(client, monkeypatch, _SUN, "新村", history)
+    assert _dates(filters) == (None, None)
+
+
+def test_assistant_turns_are_ignored(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    history = _turns(("user", "フェスに行きたい"), ("assistant", "今週末ですか、来週ですか？"))
+    filters = _ask_on(client, monkeypatch, _SUN, "新村", history, **_WRONG)
+    assert _dates(filters) == ("2026-12-03", "2026-12-04")
