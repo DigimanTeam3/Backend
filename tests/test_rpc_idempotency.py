@@ -2599,7 +2599,7 @@ def _sql_seed() -> tuple[_Insert, list[_Insert]]:
 def test_korec_sql_seed_event_matches_design() -> None:
     event = _insert_row(_sql_seed()[0])
     assert event["external_id"] == "demo-korec-shinchon-2026" and event["source"] == "seed"
-    assert (event["lat"], event["lng"]) == (37.5582, 126.9370)
+    assert (event["lat"], event["lng"]) == (37.558514, 126.939060)
     assert event["verification_radius"] == 500
     assert event["category"] == "festival" and event["area"] == "mapo-seodaemun"
     assert map_seoul_area(event["region"]) == event["area"]
@@ -2701,7 +2701,7 @@ def test_seed_demo_restores_drifted_demo_values(rpc_fake: _FakeSupabase) -> None
     )
     run_seed.seed_demo(rpc_fake, now=_DEMO_NOW)
     row = rpc_fake.rows("events", id=drifted["id"])[0]
-    assert (row["lat"], row["lng"], row["verification_radius"]) == (37.5582, 126.9370, 500)
+    assert (row["lat"], row["lng"], row["verification_radius"]) == (37.558514, 126.939060, 500)
     assert row["end_date"] == run_seed.DEMO_EVENT["end_date"]
     assert len(rpc_fake.rows("events")) == 1
 
@@ -2717,8 +2717,8 @@ def test_korec_demo_indoor_check_in_end_to_end(
 
     joined = rpc_api.post(f"/api/events/{event['id']}/participation", headers=headers)
     assert joined.status_code == 201, joined.text
-    gps = {"latitude": 37.5582 + 0.0036, "longitude": 126.9370, "accuracy": 150.0}
-    distance = _haversine_m(gps["latitude"], gps["longitude"], 37.5582, 126.9370)
+    gps = {"latitude": event["lat"] + 0.0036, "longitude": event["lng"], "accuracy": 150.0}
+    distance = _haversine_m(gps["latitude"], gps["longitude"], event["lat"], event["lng"])
     assert 300 < distance < 500
     verified = rpc_api.post(
         f"/api/participations/{joined.json()['id']}/verify", json=gps, headers=headers

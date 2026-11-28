@@ -1194,7 +1194,7 @@ _seed_values = re.search(r"VALUES \((.*?)\n\)\nON CONFLICT", SEED_SQL, flags=re.
 assert _seed_values, "cannot find the KOREC VALUES block in 0003_seed_korec_demo.sql"
 _seed_dates = re.findall(r"'(\d{4}-\d{2}-\d{2}T[0-9:]+\+09:00)'", _seed_values.group(1))
 KOREC_START, KOREC_END = _seed_dates[0], _seed_dates[1]
-KOREC_LAT, KOREC_LNG, KOREC_RADIUS = 37.5582, 126.9370, 500
+KOREC_LAT, KOREC_LNG, KOREC_RADIUS = 37.558514, 126.939060, 500
 KOREC_TITLE = "신촌 한일 컬처 데모 페스타"
 KOREC_TITLE_JA = "新村・日韓カルチャー体験フェスタ"
 KOREC_VENUE = "KOREC 신촌"
@@ -1455,9 +1455,9 @@ def upload(
     )
 
 
-# A point about 120 m north of the KOREC venue and an unusual accuracy (INV-6 markers).
+# A point about 160 m northwest of the KOREC venue and an unusual accuracy (INV-6 markers).
 NEAR_LAT, NEAR_LNG, NEAR_ACC = 37.559281, 126.937513, 17.83
-FAR_LAT, FAR_LNG = 37.571946, 126.961377  # about 2.6 km away
+FAR_LAT, FAR_LNG = 37.571946, 126.961377  # about 2.5 km away
 LOW_ACC = 231.77
 
 
@@ -1901,7 +1901,7 @@ def test_fake_seed_matches_the_korec_migration() -> None:
     block = _seed_values.group(1)
     for literal in (KOREC_TITLE, KOREC_TITLE_JA, KOREC_VENUE, KOREC_VENUE_JA):
         assert f"'{literal}'" in block
-    assert re.search(r"\b37\.5582,\s*126\.9370,\s*500,", block)
+    assert re.search(r"\b37\.558514,\s*126\.939060,\s*500,", block)
 
 
 # ==========================================================================
