@@ -606,3 +606,52 @@ def test_container_uvicorn_flags_are_understood_by_the_installed_uvicorn() -> No
     assert context.params["app"] == "app.main:app"
     assert context.params["proxy_headers"] is True
     assert context.params["forwarded_allow_ips"] == "*"
+
+
+# --------------------------------------------------------------------------
+# CORS exposes Retry-After (frontend compatibility, M1)
+# --------------------------------------------------------------------------
+
+_VERCEL_ORIGIN = "https://digiman-frontend.vercel.app"
+
+
+@pytest.fixture
+def default_cors_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """The app with the default CORS settings (`cors_origin_regex` https://.*\\.vercel\\.app)."""
+    for name in ("CORS_ORIGINS", "CORS_ORIGIN_REGEX", "API_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    assert re.fullmatch(get_settings().cors_origin_regex, _VERCEL_ORIGIN)
+    return TestClient(create_app())
+
+
+def _exposed(response: Any) -> set[str]:
+    raw = response.headers.get("access-control-expose-headers", "")
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def test_cors_exposes_retry_after_to_an_allowed_origin(default_cors_client: TestClient) -> None:
+    ok = default_cors_client.get("/api/health", headers={"Origin": _VERCEL_ORIGIN})
+    assert ok.status_code == 200
+    assert ok.headers["access-control-allow-origin"] == _VERCEL_ORIGIN
+    assert ok.headers.get("access-control-allow-credentials") == "true"
+    assert "retry-after" in _exposed(ok)
+    # Error responses (where Retry-After is sent) carry it as well.
+    missing = default_cors_client.get("/api/no-such-route", headers={"Origin": _VERCEL_ORIGIN})
+    assert missing.status_code == 404
+    assert missing.headers["access-control-allow-origin"] == _VERCEL_ORIGIN
+    assert "retry-after" in _exposed(missing)
+
+
+def test_cors_still_rejects_an_origin_it_does_not_allow(default_cors_client: TestClient) -> None:
+    response = default_cors_client.get(
+        "/api/health", headers={"Origin": "https://evil.example.com"}
+    )
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
+    preflight = default_cors_client.options(
+        "/api/health",
+        headers={"Origin": _VERCEL_ORIGIN, "Access-Control-Request-Method": "GET"},
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == _VERCEL_ORIGIN

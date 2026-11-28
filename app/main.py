@@ -33,6 +33,8 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # The client reads Retry-After on 429 (M12); it is not a CORS-safelisted header.
+        expose_headers=["Retry-After"],
     )
 
     register_exception_handlers(app)
