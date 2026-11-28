@@ -23,7 +23,7 @@ import re
 import struct
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, timedelta
 from typing import Any, Literal
@@ -126,12 +126,14 @@ def _evict_stale(cutoff: float) -> None:
         del _rate_hits[next(iter(_rate_hits))]
 
 
-def check_rate_limit(bucket: str, client_key: str) -> None:
+def check_rate_limit(bucket: str, client_key: str, limit: int | None = None) -> None:
     """Count one request; the 11th inside the window raises `429 RATE_LIMITED`.
 
+    `limit` overrides `RATE_LIMIT_MAX_REQUESTS` for one bucket (speech allows more).
     A rejected request is not recorded, so a client is let in again as soon as its
     oldest accepted request leaves the window.
     """
+    max_requests = RATE_LIMIT_MAX_REQUESTS if limit is None else limit
     now = _monotonic()
     window = RATE_LIMIT_WINDOW_SECONDS
     cutoff = now - window
@@ -140,7 +142,7 @@ def check_rate_limit(bucket: str, client_key: str) -> None:
         hits = _rate_hits.pop(key, None) or deque()
         while hits and hits[0] <= cutoff:
             hits.popleft()
-        if len(hits) >= RATE_LIMIT_MAX_REQUESTS:
+        if len(hits) >= max_requests:
             _rate_hits[key] = hits
             retry_after = max(1, math.ceil(hits[0] + window - now))
             raise AppError(
@@ -290,6 +292,30 @@ async def _structured_completion(
     except APITimeoutError:
         raise TimeoutError("OpenAI request timed out") from None
     return _completion_content(completion)
+
+
+SPEECH_INSTRUCTIONS_JA: str = (
+    "日本語のネイティブ話者として話してください。"
+    "イベント案内カウンターの係員のように、明るく、丁寧で、落ち着いた自然な口調で。"
+)
+
+
+async def request_speech(text: str) -> bytes:
+    """Text to mp3 with the configured model and voice; text and audio stay in memory."""
+    settings = get_settings()
+    client = _openai_client()
+    try:
+        async with client:
+            result = await client.audio.speech.create(
+                model=settings.openai_tts_model,
+                voice=settings.openai_tts_voice,
+                input=text,
+                instructions=SPEECH_INSTRUCTIONS_JA,
+                response_format="mp3",
+            )
+    except APITimeoutError:
+        raise TimeoutError("OpenAI request timed out") from None
+    return result.content
 
 
 async def request_transcription(audio: bytes, filename: str, content_type: str) -> str:
@@ -740,6 +766,59 @@ def _audio_extension(filename: str | None, content_type: str | None) -> str | No
         return _AUDIO_TYPES.get(media_type)
     suffix = (filename or "").rsplit(".", 1)[-1].lower() if "." in (filename or "") else ""
     return suffix if suffix in _CANONICAL_AUDIO_TYPES else None
+
+
+# --------------------------------------------------------------------------
+# D12 speech: text to mp3, with a small in-memory cache for the replay button
+# --------------------------------------------------------------------------
+
+SPEECH_CACHE_MAX_CLIPS = 64
+
+_speech_lock = threading.Lock()
+# (model, voice, text) -> mp3; insertion order, so the first key is the oldest clip.
+_speech_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+
+
+def _speech_cache_get(key: tuple[str, str, str]) -> bytes | None:
+    with _speech_lock:
+        return _speech_cache.get(key)
+
+
+def _speech_cache_put(key: tuple[str, str, str], audio: bytes) -> None:
+    with _speech_lock:
+        _speech_cache[key] = audio
+        while len(_speech_cache) > SPEECH_CACHE_MAX_CLIPS:
+            _speech_cache.popitem(last=False)
+
+
+def reset_speech_cache() -> None:
+    with _speech_lock:
+        _speech_cache.clear()
+
+
+async def speak(text: str) -> bytes:
+    """mp3 for `text` (already validated). Errors as `/concierge/transcribe` gives them.
+
+    Neither the text nor the audio is logged, written to disk or stored in the database.
+    """
+    settings = get_settings()
+    if not settings.openai_api_key:
+        raise AppError(503, "OPENAI_NOT_CONFIGURED", "Speech is not configured")
+    key = (settings.openai_tts_model, settings.openai_tts_voice, text)
+    cached = _speech_cache_get(key)
+    if cached is not None:
+        return cached
+    try:
+        audio = await asyncio.wait_for(request_speech(text), OPENAI_TIMEOUT_SECONDS)
+    except TimeoutError:
+        raise AppError(504, "TRANSCRIBE_TIMEOUT", "Speech timed out") from None
+    except Exception as exc:
+        logger.warning("Speech failed: %s", type(exc).__name__)
+        raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed") from None
+    if not isinstance(audio, bytes) or not audio:
+        raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed")
+    _speech_cache_put(key, audio)
+    return audio
 
 
 async def transcribe(

@@ -114,6 +114,7 @@ BACKEND_EXTRAS = frozenset({
     ("GET", "/api/health"),
     ("GET", "/api/health/db"),
     ("POST", "/api/concierge/helper"),  # Selected-event assistant extension
+    ("POST", "/api/concierge/speech"),  # D12: the concierge reply read aloud (mp3)
 })
 
 # D8 (11/26 meeting): companion comments and chat. No frontend screen or SPEC row yet.
@@ -1819,7 +1820,7 @@ def test_frontend_error_body_matches_backend_error_model() -> None:
     fe = _fe_interface(FE_C4, FE_API_TS, "ApiErrorBody")
     schema = ApiErrorBody.model_json_schema(by_alias=True)
     fe_shape = ({k for k, f in fe.items() if not f.optional}, set(fe))
-    backend_shape = (set(schema.get("required", [])), set(schema["properties"]) - {"detail"})
+    backend_shape = (set(schema.get("required", [])), set(schema["properties"]))
     assert fe_shape == backend_shape
 
 
