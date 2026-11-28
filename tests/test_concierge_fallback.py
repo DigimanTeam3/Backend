@@ -4893,30 +4893,45 @@ def test_speech_oversized_body_is_413(
     assert calls == []
 
 
-def test_speech_rate_limit_is_60_per_client_and_its_own_bucket(
+def _speech_limit(monkeypatch: pytest.MonkeyPatch, value: int) -> None:
+    monkeypatch.setenv("SPEECH_RATE_LIMIT_PER_MINUTE", str(value))
+    get_settings.cache_clear()
+
+
+def test_speech_rate_limit_default_is_300_per_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPEECH_RATE_LIMIT_PER_MINUTE", raising=False)
+    get_settings.cache_clear()
+    assert get_settings().speech_rate_limit_per_minute == 300
+
+
+def test_speech_rate_limit_must_be_positive(monkeypatch: pytest.MonkeyPatch) -> None:
+    _speech_limit(monkeypatch, 0)
+    with pytest.raises(ValueError, match="speech_rate_limit_per_minute"):
+        get_settings()
+
+
+def test_speech_rate_limit_follows_the_setting_and_is_its_own_bucket(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
 ) -> None:
     _patch_seam(monkeypatch, "request_speech", returns=_MP3)
-    for _ in range(60):
+    _speech_limit(monkeypatch, 5)
+    for _ in range(5):
         assert _speak(client, {"text": "同じ文"}).status_code == 200  # cache hits count too
     _assert_rate_limited(_speak(client, {"text": "同じ文"}))
-    # The other concierge buckets keep their present limit of 10.
+    # The other concierge buckets keep their constant limit of 10, whatever the setting.
+    _speech_limit(monkeypatch, 50)
     assert _svc().RATE_LIMIT_MAX_REQUESTS == 10
-    for _ in range(10):
-        _svc().check_rate_limit("messages", "testclient")
-    with pytest.raises(_svc().AppError) as refused:
-        _svc().check_rate_limit("messages", "testclient")
-    assert refused.value.status_code == 429
-    for _ in range(10):
-        _svc().check_rate_limit("transcribe", "testclient")
-    with pytest.raises(_svc().AppError):
-        _svc().check_rate_limit("transcribe", "testclient")
-    # A second client has its own speech bucket.
-    for _ in range(60):
-        _svc().check_rate_limit("speech", "second-client", _svc().SPEECH_RATE_LIMIT)
-    with pytest.raises(_svc().AppError):
-        _svc().check_rate_limit("speech", "second-client", _svc().SPEECH_RATE_LIMIT)
-    clock[0] += 61  # the window slides: the first client is let in again
+    for bucket in ("messages", "transcribe"):
+        for _ in range(10):
+            _svc().check_rate_limit(bucket, "testclient")
+        with pytest.raises(_svc().AppError) as refused:
+            _svc().check_rate_limit(bucket, "testclient")
+        assert refused.value.status_code == 429
+    # A raised setting applies to the next request without a restart.
+    for _ in range(45):
+        assert _speak(client, {"text": "同じ文"}).status_code == 200
+    _assert_rate_limited(_speak(client, {"text": "同じ文"}))
+    clock[0] += 61  # the window slides: the client is let in again
     assert _speak(client, {"text": "同じ文"}).status_code == 200
 
 
@@ -4924,11 +4939,12 @@ def test_speech_rate_limit_separates_clients_over_http(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
 ) -> None:
     _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    _speech_limit(monkeypatch, 3)
     with (
         _Client(app, client=("10.0.0.1", 1)) as first,
         _Client(app, client=("10.0.0.2", 1)) as second,
     ):
-        for _ in range(60):
+        for _ in range(3):
             assert _speak(first, {"text": "あ"}).status_code == 200
         _assert_rate_limited(_speak(first, {"text": "あ"}))
         assert _speak(second, {"text": "あ"}).status_code == 200

@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.core.security import CurrentUser
 from app.db.supabase import SupabaseDep
@@ -71,7 +72,8 @@ def _limit_messages(request: Request) -> None:
 
 
 def _limit_speech(request: Request) -> None:
-    service.check_rate_limit("speech", _client_key(request), service.SPEECH_RATE_LIMIT)
+    limit = get_settings().speech_rate_limit_per_minute
+    service.check_rate_limit("speech", _client_key(request), limit)
 
 
 def _declared_length(request: Request) -> int | None:

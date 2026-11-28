@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     # D12 concierge speech (text to mp3)
     openai_tts_model: str = "gpt-4o-mini-tts-2025-12-15"
     openai_tts_voice: str = "coral"
+    # Speech requests per client per minute. The frontend asks sentence by sentence, so one
+    # reply is 5 to 11 requests, and many phones at the venue share one address.
+    speech_rate_limit_per_minute: int = 300
     # D11 mission assignment: local decision model (LM Studio), called by the pipeline only
     decision_api_base_url: str = "http://127.0.0.1:1234/v1"
     decision_model: str = "d1-2b"
@@ -70,6 +73,13 @@ class Settings(BaseSettings):
     # Check-in tuning
     default_verification_radius_m: int = 300
     max_location_accuracy_m: int = 200
+
+    @field_validator("speech_rate_limit_per_minute")
+    @classmethod
+    def _positive_speech_limit(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("speech_rate_limit_per_minute must be at least 1")
+        return value
 
     @field_validator("api_prefix")
     @classmethod

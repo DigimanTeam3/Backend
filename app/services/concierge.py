@@ -772,7 +772,6 @@ def _audio_extension(filename: str | None, content_type: str | None) -> str | No
 # D12 speech: text to mp3, with a small in-memory cache for the replay button
 # --------------------------------------------------------------------------
 
-SPEECH_RATE_LIMIT = 60  # one reply is up to four clips, and many phones share one address
 SPEECH_CACHE_MAX_CLIPS = 64
 
 _speech_lock = threading.Lock()
