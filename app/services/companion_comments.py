@@ -1,7 +1,7 @@
 """Companion post comments (D8a): list, create, delete.
 
 Plain PostgREST calls only (`select("*")` with `eq`/`in_`, `insert`, `delete`), as in
-`app/services/companions.py`. Sorting and pagination are done in Python.
+`app/services/companions.py`. Sorting, pagination and the exact total are requested from PostgREST.
 """
 
 from typing import Any
@@ -10,7 +10,7 @@ from postgrest.exceptions import APIError
 from supabase import Client
 
 from app.core.exceptions import AppError
-from app.core.time import parse_datetime, to_kst_iso
+from app.core.time import to_kst_iso
 from app.schemas.companion import UserSummary
 from app.schemas.companion_comment import (
     CompanionComment,
@@ -63,18 +63,30 @@ def list_comments(
 ) -> CompanionCommentList:
     """Comments of a post, oldest first."""
     _ensure_post(db, post_id)
-    rows = sorted(
-        _select(db, TABLE, post_id=post_id),
-        key=lambda row: (parse_datetime(row["created_at"]), row["id"]),
-    )
     start = (page - 1) * size
-    window = rows[start : start + size]
-    users = _users_by_id(db, {row["author_id"] for row in window})
+    def query():
+        return db.table(TABLE).select("*", count="exact").eq("post_id", post_id)
+
+    try:
+        # PostgreSQL offsets are signed bigint. Route pages have no such upper bound.
+        if start > 2**63 - 1:
+            result = query().limit(0).execute()
+        else:
+            result = (
+                query().order("created_at").order("id").range(start, start + size - 1).execute()
+            )
+        rows = result.data or []
+    except APIError as exc:
+        if exc.code != "PGRST103":
+            raise
+        result = query().limit(0).execute()
+        rows = []
+    users = _users_by_id(db, {row["author_id"] for row in rows})
     return CompanionCommentList(
-        items=[_to_model(row, users, user_id) for row in window],
+        items=[_to_model(row, users, user_id) for row in rows],
         page=page,
         size=size,
-        total=len(rows),
+        total=result.count or 0,
     )
 
 

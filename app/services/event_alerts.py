@@ -8,6 +8,7 @@ and per-run limits. A failed push is logged (without the token) and counted.
 """
 
 import logging
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -135,37 +136,55 @@ def new_events_since(client: Any, since: datetime) -> list[dict[str, Any]]:
         start += PAGE_SIZE
 
 
+def _rows_by_id(query_factory: Callable[[], Any]) -> Iterator[dict[str, Any]]:
+    """Read to exhaustion even if the server's row cap is below PAGE_SIZE."""
+    last_id = None
+    while True:
+        query = query_factory().order("id").limit(PAGE_SIZE)
+        if last_id is not None:
+            query = query.gt("id", last_id)
+        page = query.execute().data or []
+        if not page:
+            return
+        yield from page
+        last_id = page[-1]["id"]
+
+
 def load_conditions(client: Any) -> list[dict[str, Any]]:
-    result = (
-        client.table("saved_conditions")
-        .select(CONDITION_COLUMNS)
-        .eq("notify_line", True)
-        .order("id")
-        .execute()
-    )
-    return list(result.data or [])
+    def query():
+        return client.table("saved_conditions").select(CONDITION_COLUMNS).eq("notify_line", True)
+
+    return list(_rows_by_id(query))
 
 
 def _existing_pairs(client: Any, event_ids: list[Any]) -> set[tuple[Any, Any]]:
     pairs: set[tuple[Any, Any]] = set()
-    for i in range(0, len(event_ids), ID_CHUNK):  # keep each request URL short
-        result = (
-            client.table("notifications")
-            .select("user_id,event_id")
-            .in_("event_id", event_ids[i : i + ID_CHUNK])
-            .execute()
-        )
-        pairs.update((row["user_id"], row["event_id"]) for row in (result.data or []))
+    for i in range(0, len(event_ids), ID_CHUNK):
+        event_chunk = event_ids[i : i + ID_CHUNK]
+
+        def query(ids=event_chunk):
+            return (
+                client.table("notifications").select("id,user_id,event_id").in_("event_id", ids)
+            )
+
+        pairs.update((row["user_id"], row["event_id"]) for row in _rows_by_id(query))
     return pairs
 
 
 def _line_ids(client: Any, user_ids: list[Any]) -> dict[Any, str]:
-    if not user_ids:
-        return {}
-    result = client.table("users").select("id,line_user_id").in_("id", user_ids).execute()
-    return {
-        row["id"]: row["line_user_id"] for row in (result.data or []) if row.get("line_user_id")
-    }
+    line_ids: dict[Any, str] = {}
+    for i in range(0, len(user_ids), ID_CHUNK):
+        user_chunk = user_ids[i : i + ID_CHUNK]
+
+        def query(ids=user_chunk):
+            return client.table("users").select("id,line_user_id").in_("id", ids)
+
+        line_ids.update(
+            (row["id"], row["line_user_id"])
+            for row in _rows_by_id(query)
+            if row.get("line_user_id")
+        )
+    return line_ids
 
 
 def _insert_notification(

@@ -461,3 +461,28 @@ def test_row_cap_is_per_user_not_per_condition(db: _FakeSupabase) -> None:
 
 def test_row_cap_setting_defaults_to_20() -> None:
     assert get_settings().alert_max_rows_per_user == 20
+
+
+
+def test_alert_reads_across_a_server_response_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_rpc_idempotency import _Response
+
+    class CappedSupabase(_FakeSupabase):
+        def _execute(self, query):
+            response = super()._execute(query)
+            if query._verb == "select" and isinstance(response.data, list):
+                return _Response(response.data[:2], response.count)
+            return response
+
+    db = CappedSupabase()
+    monkeypatch.setattr(event_alerts, "ID_CHUNK", 3)
+    users = [_user(db, f"U{i}") for i in range(5)]
+    for user_id in users:
+        _condition(db, user_id)
+    events = [_event(db, 1)]
+    push = Recorder()
+
+    assert _run(db, events, push).written == 5
+    assert {recipient for recipient, _ in push.sent} == {f"U{i}" for i in range(5)}
+    assert _run(db, events, push).written == 0
+    assert len(db.rows("notifications")) == 5

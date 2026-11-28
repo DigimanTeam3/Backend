@@ -13,11 +13,12 @@ import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
-from app.api.routes import companion_chat
+from app.api.routes import companion_chat, companion_comments
 from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.db.supabase import get_supabase
 from app.main import create_app
+from app.services import concierge as concierge_service
 
 AUTHOR, MEMBER, PENDING, REJECTED, CANCELLED, STRANGER = 1, 2, 3, 4, 5, 6
 POST = 10
@@ -167,7 +168,9 @@ class FakeSupabase:
 def _jwt_secret(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-secret-not-real-0123456789abcdef")
     get_settings.cache_clear()
+    concierge_service.reset_rate_limits()
     yield
+    concierge_service.reset_rate_limits()
     get_settings.cache_clear()
 
 
@@ -386,3 +389,25 @@ def test_route_is_mounted_once(app) -> None:
     assert methods == ["GET", "POST"]
     operations = app.openapi()["paths"]["/api/companions/{postId}/messages"]
     assert sorted(operations) == ["get", "post"]
+
+
+def test_chat_write_rejects_oversized_body_before_validation(
+    client: TestClient, fake: FakeSupabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(companion_comments, "MAX_WRITE_BODY_BYTES", 8)
+    response = client.post(
+        url(), content=iter([b"12345", b"67890"]), headers=auth(MEMBER)
+    )
+    assert response.status_code == 413
+    assert code_of(response) == "PAYLOAD_TOO_LARGE"
+    assert fake.tables["chat_messages"] == []
+
+
+def test_chat_write_rate_limit_runs_before_json_validation(client: TestClient) -> None:
+    for index in range(10):
+        assert send(client, MEMBER, f"m{index}").status_code == 201
+    response = client.post(
+        url(), content=b"{", headers={**auth(MEMBER), "content-type": "application/json"}
+    )
+    assert response.status_code == 429
+    assert code_of(response) == "RATE_LIMITED"

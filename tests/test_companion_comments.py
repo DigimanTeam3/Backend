@@ -20,6 +20,7 @@ from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.db.supabase import get_supabase
 from app.main import create_app
+from app.services import concierge as concierge_service
 
 MIGRATION = (
     Path(__file__).resolve().parents[1] / "supabase" / "migrations" / "0007_companion_comments.sql"
@@ -38,6 +39,7 @@ COMMENTS_PATH = "/companions/{postId}/comments"
 class _Result:
     def __init__(self, data: Any) -> None:
         self.data = data
+        self.count: int | None = None
 
 
 class _Query:
@@ -47,14 +49,18 @@ class _Query:
         self._op: str | None = None
         self._payload: dict[str, Any] | None = None
         self._filters: list[tuple[str, set[str]]] = []
+        self._orders: list[str] = []
+        self._range: tuple[int, int] | None = None
+        self._count: str | None = None
 
     def _start(self, op: str, payload: dict[str, Any] | None = None) -> "_Query":
         assert self._op is None, f"one operation per query, got {op} after {self._op}"
         self._op, self._payload = op, payload
         return self
 
-    def select(self, *columns: str) -> "_Query":
+    def select(self, *columns: str, count: str | None = None) -> "_Query":
         assert columns in ((), ("*",)), "select('*') only"
+        self._count = count
         return self._start("select")
 
     def insert(self, row: dict[str, Any]) -> "_Query":
@@ -73,13 +79,37 @@ class _Query:
         self._filters.append((column, {str(value) for value in values}))
         return self
 
+    def order(self, column: str, *, desc: bool = False) -> "_Query":
+        assert not desc
+        self._orders.append(column)
+        return self
+
+    def range(self, start: int, end: int) -> "_Query":
+        self._range = (start, end)
+        return self
+
+    def limit(self, count: int) -> "_Query":
+        self._range = (0, count - 1)
+        return self
+
     def _matches(self, row: dict[str, Any]) -> bool:
         return all(str(row.get(column)) in allowed for column, allowed in self._filters)
 
     def execute(self) -> _Result:
         rows = self._db.tables[self._table]
         if self._op == "select":
-            return _Result([dict(row) for row in rows if self._matches(row)])
+            found = [dict(row) for row in rows if self._matches(row)]
+            for column in reversed(self._orders):
+                found.sort(key=lambda row: row[column])
+            total = len(found)
+            if self._range is not None:
+                start, end = self._range
+                if start and start >= total:
+                    raise APIError({"code": "PGRST103", "message": "Invalid range"})
+                found = found[start : end + 1]
+            result = _Result(found)
+            result.count = total if self._count == "exact" else None
+            return result
         if self._op == "delete":
             assert self._filters, "delete without a filter"
             gone = [row for row in rows if self._matches(row)]
@@ -138,7 +168,9 @@ def _clean_settings(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-secret-not-real-0123456789abcdef")
     get_settings.cache_clear()
+    concierge_service.reset_rate_limits()
     yield
+    concierge_service.reset_rate_limits()
     get_settings.cache_clear()
 
 
@@ -229,6 +261,12 @@ def test_list_is_public_oldest_first_and_not_mine_without_token(client: TestClie
     assert item["createdAt"].endswith("+09:00")
 
 
+def test_public_comment_openapi_documents_anonymous_and_bearer_access(client: TestClient) -> None:
+    operation = client.app.openapi()["paths"][f"/api{COMMENTS_PATH}"]["get"]
+    assert {} in operation["security"] and {"HTTPBearer": []} in operation["security"]
+    assert "bearer token is optional" in operation["description"]
+
+
 def test_list_marks_own_comments(client: TestClient) -> None:
     post_ok(client, "mine", user=OTHER)
     post_ok(client, "theirs", user=THIRD)
@@ -249,6 +287,9 @@ def test_list_paginates_and_only_shows_this_post(client: TestClient) -> None:
 
     last = client.get(url(POST), params={"page": 3, "size": 2}).json()
     assert [item["id"] for item in last["items"]] == ids[4:]
+    assert client.get(url(POST), params={"page": 4, "size": 2}).json() == {
+        "items": [], "page": 4, "size": 2, "total": 5,
+    }
 
 
 @pytest.mark.parametrize("params", [{"page": 0}, {"size": 0}, {"size": 51}])
@@ -364,3 +405,23 @@ def test_delete_on_unknown_post_is_404(client: TestClient) -> None:
 def test_delete_rejects_bad_comment_id(client: TestClient) -> None:
     response = client.delete(url(POST, 0), headers=auth(OTHER))
     assert_error(response, 400, "VALIDATION_ERROR", "commentId")
+
+
+def test_comment_write_rejects_oversized_body_before_validation(
+    client: TestClient, fake: FakeSupabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(companion_comments, "MAX_WRITE_BODY_BYTES", 8)
+    response = client.post(
+        url(POST), content=b"{\"content\":\"too large\"}", headers=auth(OTHER)
+    )
+    assert_error(response, 413, "PAYLOAD_TOO_LARGE")
+    assert fake.tables["companion_comments"] == []
+
+
+def test_comment_write_rate_limit_runs_before_json_validation(client: TestClient) -> None:
+    for index in range(10):
+        assert post_comment(client, f"c{index}").status_code == 201
+    response = client.post(
+        url(POST), content=b"{", headers={**auth(OTHER), "content-type": "application/json"}
+    )
+    assert_error(response, 429, "RATE_LIMITED")
