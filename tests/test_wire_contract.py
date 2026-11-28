@@ -2435,22 +2435,7 @@ def test_sdd_path_is_ignored_on_this_host(entry: str) -> None:
     assert _check_ignore(_ignore_probe(entry)) == 0
 
 
-@pytest.mark.parametrize(
-    "entry",
-    [
-        pytest.param(
-            entry,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="D1 defect (repo hygiene): .omc/ is ignored only by the host's global "
-                "git excludesfile, not by .gitignore or .git/info/exclude",
-            ),
-        )
-        if entry == ".omc/"
-        else entry
-        for entry in SDD_PATHS
-    ],
-)
+@pytest.mark.parametrize("entry", SDD_PATHS)
 def test_sdd_path_is_ignored_by_repository_rules_alone(entry: str) -> None:
     """Without the user's global excludesfile, as on a fresh clone on another host."""
     assert _check_ignore(_ignore_probe(entry), "-c", f"core.excludesFile={os.devnull}") == 0

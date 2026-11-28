@@ -44,5 +44,6 @@ docs/SDD_*.md
 docs/domains
 .claude
 .codex
+.omc/
 .local
 scripts/wt.sh
