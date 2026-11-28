@@ -1739,10 +1739,21 @@ def test_messages_keyword_miss_on_the_llm_path_retries_without_keywords(
     assert recommendation == []  # model wording could claim the dropped word matched
 
 
+def _set_paid(db: _FakeSupabase, *event_ids: int) -> None:
+    for row in db.tables["events"]:
+        if row["id"] in event_ids:
+            row["is_free"] = False
+
+
 def test_messages_weekend_free_exhibition_question_is_answered(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
 ) -> None:
-    """The live 15:55 case: keywords ["無料", "전시회"] matched nothing."""
+    """The live 21:13 case: 無料 is the free filter, not a keyword, and the Korean
+    translation the model added (전시회) is not shown to a Japanese user."""
+    _set_paid(fake_db, 8)  # a paid exhibition in the same window must not be offered
     date_from = (_today() + timedelta(days=1)).isoformat()
     date_to = (_today() + timedelta(days=3)).isoformat()
     _patch_seam(
@@ -1754,9 +1765,10 @@ def test_messages_weekend_free_exhibition_question_is_answered(
     )
     _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
 
-    body = _ask(client, "今週末に行ける無料の展示はありますか？").json()
+    body = _ask(client, "今週末、無料で行ける展示はありますか").json()
 
-    _assert_speaking(body, [4, 8])
+    _assert_speaking(body, [4])
+    assert all(item["event"]["isFree"] for item in body["events"])
     assert body["filters"] == {
         "dateFrom": date_from,
         "dateTo": date_to,
@@ -1767,9 +1779,129 @@ def test_messages_weekend_free_exhibition_question_is_answered(
     }
     start, end = _today() + timedelta(days=1), _today() + timedelta(days=3)
     assert body["reply"] == (
-        "「無料」「전시회」に一致するイベントは見つかりませんでした。"
-        f"代わりに、{start.month}/{start.day}〜{end.month}/{end.day}・展示の条件に合う"
+        "キーワードに一致するイベントは見つかりませんでした。"
+        f"代わりに、{start.month}/{start.day}〜{end.month}/{end.day}・展示・無料の条件に合う"
         "イベントをご紹介します。"
+    )
+    assert "無料」" not in body["reply"] and "전시회" not in body["reply"]
+
+
+def test_messages_free_plus_a_real_keyword_on_the_llm_path(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+) -> None:
+    _set_paid(fake_db, 7)  # 송파 뮤지컬 페스타 is a musical too, but paid
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(keywords=["無料", "ミュージカル", "뮤지컬", "무료"]),
+    )
+    recommendation = _patch_seam(
+        monkeypatch,
+        "request_recommendation",
+        returns=_draft("無料のミュージカルです。", {5: "理由"}),
+    )
+
+    body = _ask(client, "タダで見られるミュージカルある？").json()
+
+    _assert_speaking(body, [5])
+    assert body["filters"]["keywords"] == ["ミュージカル", "뮤지컬"]
+    assert body["reply"] == "無料のミュージカルです。"
+    assert recommendation[0]["filters"].keywords == ["ミュージカル", "뮤지컬"]
+
+
+def test_messages_free_word_alone_on_the_llm_path_is_a_filter(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+) -> None:
+    _set_paid(fake_db, 1)
+    _patch_seam(monkeypatch, "request_extraction", returns=_extracted(keywords=["free"]))
+    recommendation = _patch_seam(
+        monkeypatch, "request_recommendation", returns=_draft("どうぞ。", {})
+    )
+    body = _ask(client, "free events?").json()
+    _assert_speaking(body, [4, 8, 3])  # id 1 (paid) and 2 (paid) are left out
+    assert body["filters"]["keywords"] == []
+    assert len(recommendation) == 1  # nothing was relaxed, so the model words the reply
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_ids", "keywords"),
+    [
+        ("無料の展示を教えて", [4], []),
+        ("무료 전시 추천해줘", [4], []),
+        ("無料のランタン", [1], ["ランタン"]),
+    ],
+)
+def test_messages_free_filter_on_the_fallback_path(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    text: str,
+    expected_ids: list[int],
+    keywords: list[str],
+) -> None:
+    _set_paid(fake_db, 8)
+    body = _ask(client, text).json()
+    _assert_speaking(body, expected_ids)
+    assert body["filters"]["keywords"] == keywords
+    assert all(item["event"]["isFree"] for item in body["events"])
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("無料", True),
+        ("無料で行ける", True),
+        ("入場無料", True),
+        ("タダで", True),
+        ("free", True),
+        ("FREE entry", True),
+        ("무료", True),
+        ("무료로", True),
+        ("공짜", True),
+        ("0円", True),
+        ("フリーマーケット", False),
+        ("ただいま", False),
+        ("freedom", False),
+        ("展示", False),
+    ],
+)
+def test_free_words(text: str, expected: bool) -> None:
+    assert _svc().free_requested(text) is expected
+
+
+def test_free_words_are_removed_from_keywords() -> None:
+    found, rest = _svc().split_free_keywords(["無料", "無料展示", "무료로", "ランタン", "Free"])
+    assert found is True
+    assert rest == ["展示", "ランタン"]
+    assert _svc().split_free_keywords(["ランタン"]) == (False, ["ランタン"])
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("江南のドラゴン", "「ドラゴン」"),
+        ("강남 드래곤 행사", "「드래곤」"),
+    ],
+)
+def test_relaxed_reply_lists_only_words_in_the_users_language(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None, text: str, shown: str
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(area="gangnam-songpa", keywords=["ドラゴン", "드래곤"]),
+    )
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+    body = _ask(client, text).json()
+    _assert_speaking(body, GANGNAM_PERFORMANCE)
+    assert body["reply"] == (
+        f"{shown}に一致するイベントは見つかりませんでした。"
+        "代わりに、江南・松坡の条件に合うイベントをご紹介します。"
     )
 
 

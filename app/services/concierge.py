@@ -87,6 +87,7 @@ REPLY_FALLBACK_SPEAKING_JA: str = (
 REPLY_RELAXED_KEYWORDS_JA: str = "{words}に一致するイベントは見つかりませんでした。"
 REPLY_RELAXED_KEYWORDS_SHORT_JA: str = "キーワードに一致するイベントは見つかりませんでした。"
 REPLY_RELAXED_CONDITIONS_JA: str = "代わりに、{conditions}の条件に合うイベントをご紹介します。"
+FREE_LABEL_JA: str = "無料"
 REPLY_RELAXED_ANY_JA: str = "代わりに、開催中・開催予定のイベントをご紹介します。"
 REPLY_CLARIFY_DEFAULT_JA: str = (
     "どんなイベントをお探しですか？日にちやエリア、ジャンルを教えてください。"
@@ -914,6 +915,55 @@ _STOPWORDS = frozenset(
 _KEYWORD_RUN_RE = re.compile(r"[ァ-ヺー]{2,}|[一-鿿々]{2,}|[가-힣]{2,}|[A-Za-z0-9]{2,}")
 
 
+# Words for "free of charge". They set the free filter and are never searched as keywords.
+# フリー and ただ are left out: フリーマーケット and ただいま are not about price.
+_FREE_WORDS: tuple[str, ...] = ("入場無料", "無料", "無償", "タダ", "0円", "０円", "무료", "공짜")
+_FREE_LATIN_RE = re.compile(r"(?<![A-Za-z])free(?![A-Za-z])", re.IGNORECASE)
+
+
+def _strip_free(text: str) -> tuple[bool, str]:
+    """Whether `text` asks for free events, and `text` with those words blanked."""
+    found = False
+    for word in _FREE_WORDS:
+        if word in text:
+            found = True
+            text = text.replace(word, " ")
+    text, count = _FREE_LATIN_RE.subn(" ", text)
+    return found or count > 0, text
+
+
+def free_requested(text: str) -> bool:
+    return _strip_free(text)[0]
+
+
+def split_free_keywords(keywords: list[str]) -> tuple[bool, list[str]]:
+    """Free words removed from `keywords`; a keyword left with no searchable run is dropped."""
+    found = False
+    rest: list[str] = []
+    for keyword in keywords:
+        hit, remainder = _strip_free(keyword)
+        if not hit:
+            rest.append(keyword)
+            continue
+        found = True
+        remainder = " ".join(remainder.split())
+        if _KEYWORD_RUN_RE.search(remainder) and remainder not in rest:
+            rest.append(remainder)
+    return found, rest
+
+
+_HANGUL_RE = re.compile(r"[가-힣ᄀ-ᇿ㄰-㆏]")
+_KANA_RE = re.compile(r"[ぁ-ゖァ-ヺー]")
+
+
+def words_in_user_language(words: list[str], text: str) -> list[str]:
+    """`words` written in the script of `text`: no hangul for a Japanese question, no kana
+    for a Korean one. A question with hangul and no kana counts as Korean."""
+    korean = bool(_HANGUL_RE.search(text)) and not _KANA_RE.search(text)
+    other = _KANA_RE if korean else _HANGUL_RE
+    return [word for word in words if not other.search(word)]
+
+
 def _match_alias(text: str, table: dict[str, tuple[str, ...]]) -> tuple[str | None, str]:
     """The value of the longest alias found in `text`, and `text` with every alias blanked.
 
@@ -947,8 +997,11 @@ def _date_range(word: str, today: date) -> tuple[date, date]:
 
 
 def fallback_filters(text: str, today: date) -> ConciergeFilters:
-    """Filters built from `text` alone with alias tables; never asks a question."""
-    rest = text
+    """Filters built from `text` alone with alias tables; never asks a question.
+
+    Free words are blanked first, so they never become keywords (see `free_requested`).
+    """
+    _, rest = _strip_free(text)
     date_from = date_to = None
     for word, aliases in _DATE_ALIASES:
         if any(alias in rest for alias in aliases):
@@ -974,7 +1027,12 @@ def _to_summary(item: EventSummary) -> EventSummary:
 
 
 def find_events(
-    db: Client, filters: ConciergeFilters, today: date, *, relax_keywords: bool
+    db: Client,
+    filters: ConciergeFilters,
+    today: date,
+    *,
+    relax_keywords: bool,
+    free_only: bool = False,
 ) -> list[EventSummary]:
     """Real `events` rows for `filters`, at most `MAX_RECOMMENDED_EVENTS`, in DB order.
 
@@ -998,6 +1056,7 @@ def find_events(
             date_to=date_to,
             sort="date",
             size=limit,
+            free_only=free_only,
         )
         return [_to_summary(item) for item in list_events(db, params).items]
 
@@ -1014,7 +1073,9 @@ def find_events(
     return list(found.values())[:limit]
 
 
-def _remaining_conditions(filters: ConciergeFilters, today: date) -> list[str]:
+def _remaining_conditions(
+    filters: ConciergeFilters, today: date, *, free_only: bool = False
+) -> list[str]:
     """Japanese labels of the conditions `find_events` applies besides keywords."""
     labels: list[str] = []
     date_from, date_to = _valid_date(filters.date_from), _valid_date(filters.date_to)
@@ -1034,19 +1095,23 @@ def _remaining_conditions(filters: ConciergeFilters, today: date) -> list[str]:
         labels.append(AREA_LABELS_JA[filters.area])
     if filters.category in CATEGORY_LABELS_JA:
         labels.append(CATEGORY_LABELS_JA[filters.category])
+    if free_only:
+        labels.append(FREE_LABEL_JA)
     return labels
 
 
-def relaxed_reply(dropped: list[str], applied: ConciergeFilters, today: date) -> str:
+def relaxed_reply(
+    dropped: list[str], applied: ConciergeFilters, today: date, *, free_only: bool = False
+) -> str:
     """The reply for events found without `dropped`: names the conditions they do meet."""
-    conditions = _remaining_conditions(applied, today)
+    conditions = _remaining_conditions(applied, today, free_only=free_only)
     tail = (
         REPLY_RELAXED_CONDITIONS_JA.format(conditions="・".join(conditions))
         if conditions
         else REPLY_RELAXED_ANY_JA
     )
     head = REPLY_RELAXED_KEYWORDS_JA.format(words="".join(f"「{word}」" for word in dropped))
-    if len(head) + len(tail) > MAX_REPLY_LENGTH:
+    if not dropped or len(head) + len(tail) > MAX_REPLY_LENGTH:
         head = REPLY_RELAXED_KEYWORDS_SHORT_JA
     return head + tail
 
@@ -1115,10 +1180,17 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     text, history = payload.text, payload.history
 
     filters: ConciergeFilters | None = None
+    free_only = free_requested(text)
     try:
         extracted = await _within_budget(lambda: request_extraction(text, history, today), deadline)
         extracted = ExtractedConditions.model_validate(extracted, from_attributes=True)
         filters = normalize_extraction(extracted)
+        # A free word is the free filter, never a keyword (the model may add it, or its
+        # Korean translation, to the keywords).
+        free_in_keywords, keywords = split_free_keywords(filters.keywords)
+        if free_in_keywords:
+            free_only = True
+            filters = filters.model_copy(update={"keywords": keywords})
         missing = [item for item in extracted.missing if isinstance(item, str) and item.strip()]
         if missing and _assistant_turns(history) < MAX_CLARIFYING_TURNS:
             question = _bounded_text(extracted.clarifying_question_ja, MAX_REPLY_LENGTH)
@@ -1137,18 +1209,25 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     if filters is None:
         filters = fallback_filters(text, today)
 
-    events = await run_in_threadpool(find_events, db, filters, today, relax_keywords=not used_llm)
+    events = await run_in_threadpool(
+        find_events, db, filters, today, relax_keywords=not used_llm, free_only=free_only
+    )
     # Model path: keywords the model chose must not turn a searchable request into
     # "not found". Retry once with the same date, area and category, and report the
     # filters that produced the answer. (The fallback path relaxes inside find_events.)
     dropped: list[str] = []
+    relaxed = False
     if not events and used_llm and filters.keywords:
         without_keywords = filters.model_copy(update={"keywords": []})
         events = await run_in_threadpool(
-            find_events, db, without_keywords, today, relax_keywords=False
+            find_events, db, without_keywords, today, relax_keywords=False, free_only=free_only
         )
         if events:
-            dropped, filters = list(filters.keywords), without_keywords
+            # Only the words in the user's own language are named (the model also adds
+            # Korean translations to search Korean titles).
+            dropped = words_in_user_language(list(filters.keywords), text)
+            filters = without_keywords
+            relaxed = True
     if not events:
         return ConciergeMessageResponse(
             state="not_found",
@@ -1161,7 +1240,7 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     draft: RecommendationDraft | None = None
     # A relaxed answer gets fixed wording and row-only reasons: the model's text could
     # still present the events as matching the dropped words.
-    if used_llm and not dropped:
+    if used_llm and not relaxed:
         try:
             raw = await _within_budget(
                 lambda: request_recommendation(text, filters, events), deadline
@@ -1172,8 +1251,8 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
             draft = None
 
     items, reply = _grounded_events(events, draft)
-    if dropped:
-        reply = relaxed_reply(dropped, filters, today)
+    if relaxed:
+        reply = relaxed_reply(dropped, filters, today, free_only=free_only)
     return ConciergeMessageResponse(
         state="speaking", reply=reply, filters=filters, events=items, suggest_ticket=False
     )
