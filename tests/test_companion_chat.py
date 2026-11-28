@@ -403,11 +403,10 @@ def test_chat_write_rejects_oversized_body_before_validation(
     assert fake.tables["chat_messages"] == []
 
 
-def test_chat_write_rate_limit_runs_before_json_validation(client: TestClient) -> None:
+def test_chat_write_rate_limit_is_per_user(client: TestClient) -> None:
     for index in range(10):
         assert send(client, MEMBER, f"m{index}").status_code == 201
-    response = client.post(
-        url(), content=b"{", headers={**auth(MEMBER), "content-type": "application/json"}
-    )
+    response = send(client, MEMBER, "over budget")
     assert response.status_code == 429
     assert code_of(response) == "RATE_LIMITED"
+    assert send(client, AUTHOR, "same IP, other user").status_code == 201

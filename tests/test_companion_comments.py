@@ -418,10 +418,14 @@ def test_comment_write_rejects_oversized_body_before_validation(
     assert fake.tables["companion_comments"] == []
 
 
-def test_comment_write_rate_limit_runs_before_json_validation(client: TestClient) -> None:
-    for index in range(10):
+def test_comment_write_rate_limit_is_per_user(client: TestClient) -> None:
+    for _ in range(11):
+        assert_error(client.post(url(POST), json={"content": "guest"}), 401, "UNAUTHORIZED")
+    comment = post_ok(client, "first")
+    for index in range(9):
         assert post_comment(client, f"c{index}").status_code == 201
-    response = client.post(
-        url(POST), content=b"{", headers={**auth(OTHER), "content-type": "application/json"}
-    )
+
+    response = client.delete(url(POST, comment["id"]), headers=auth(OTHER))
     assert_error(response, 429, "RATE_LIMITED")
+    assert int(response.headers["Retry-After"]) > 0
+    assert post_comment(client, "same IP, other user", user=AUTHOR).status_code == 201

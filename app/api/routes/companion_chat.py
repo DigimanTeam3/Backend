@@ -6,7 +6,7 @@ Paths are complete here; `app/api/router.py` adds only the `/api` prefix.
 
 from fastapi import APIRouter, Query
 
-from app.api.routes.companion_comments import CompanionWriteRoute
+from app.api.routes.companion_comments import CompanionWriter, CompanionWriteRoute
 from app.api.routes.companions import BIGINT_MAX, PostId
 from app.core.security import CurrentUser
 from app.db.supabase import SupabaseDep
@@ -29,6 +29,6 @@ def list_chat_messages(
 
 @router.post("/companions/{postId}/messages", response_model=ChatMessage, status_code=201)
 def send_chat_message(
-    post_id: PostId, body: ChatMessageCreate, user_id: CurrentUser, db: SupabaseDep
+    post_id: PostId, body: ChatMessageCreate, user_id: CompanionWriter, db: SupabaseDep
 ) -> ChatMessage:
     return service.send_message(db, post_id, user_id, body)

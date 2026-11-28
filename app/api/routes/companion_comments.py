@@ -7,7 +7,7 @@ Paths are complete here; `app/api/router.py` adds only the `/api` prefix.
 from collections.abc import Awaitable, Callable
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from fastapi.routing import APIRoute
 
 from app.core.exceptions import AppError
@@ -29,16 +29,13 @@ class CompanionWriteRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def guarded(request: Request) -> Response:
-            if request.method in {"POST", "DELETE"}:
-                client = request.client
-                check_rate_limit("companion-writes", client.host if client else "unknown")
-                if request.method == "POST":
-                    body = await _read_bounded_body(request)
+            if request.method == "POST":
+                body = await _read_bounded_body(request)
 
-                    async def receive():
-                        return {"type": "http.request", "body": body, "more_body": False}
+                async def receive():
+                    return {"type": "http.request", "body": body, "more_body": False}
 
-                    request = Request(request.scope, receive)
+                request = Request(request.scope, receive)
             return await handler(request)
 
         return guarded
@@ -59,6 +56,13 @@ async def _read_bounded_body(request: Request) -> bytes:
         body.extend(chunk)
     return bytes(body)
 
+
+def _limit_companion_writer(user_id: CurrentUser) -> int:
+    check_rate_limit("companion-writes", str(user_id))
+    return user_id
+
+
+CompanionWriter = Annotated[int, Depends(_limit_companion_writer)]
 
 router = APIRouter(tags=["companion-comments"], route_class=CompanionWriteRoute)
 
@@ -90,13 +94,13 @@ def list_comments(
     status_code=201,
 )
 def create_comment(
-    post_id: PostId, body: CompanionCommentCreate, user_id: CurrentUser, db: SupabaseDep
+    post_id: PostId, body: CompanionCommentCreate, user_id: CompanionWriter, db: SupabaseDep
 ) -> CompanionComment:
     return service.create_comment(db, post_id, user_id, body)
 
 
 @router.delete("/companions/{postId}/comments/{commentId}", status_code=204)
 def delete_comment(
-    post_id: PostId, comment_id: CommentId, user_id: CurrentUser, db: SupabaseDep
+    post_id: PostId, comment_id: CommentId, user_id: CompanionWriter, db: SupabaseDep
 ) -> None:
     service.delete_comment(db, post_id, comment_id, user_id)
