@@ -557,6 +557,8 @@ def test_optional_route_slots_cover_all_domains() -> None:
         "auth",
         "events",
         "companions",
+        "companion_comments",
+        "companion_chat",
         "participations",
         "missions",
         "uploads",

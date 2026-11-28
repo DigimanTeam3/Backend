@@ -112,6 +112,17 @@ SPEC_TIER2: tuple[tuple[str, str, str], ...] = (
 # D1 brief: liveness and DB readiness, not part of the frontend contract.
 BACKEND_EXTRAS = frozenset({("GET", "/api/health"), ("GET", "/api/health/db")})
 
+# D8 (11/26 meeting): companion comments and chat. No frontend screen or SPEC row yet.
+D8_COMPANION_EXTRAS = frozenset(
+    {
+        ("GET", "/api/companions/{postId}/comments"),
+        ("POST", "/api/companions/{postId}/comments"),
+        ("DELETE", "/api/companions/{postId}/comments/{commentId}"),
+        ("GET", "/api/companions/{postId}/messages"),
+        ("POST", "/api/companions/{postId}/messages"),
+    }
+)
+
 
 def _loose(path: str) -> str:
     return re.sub(r"\{[^}]+\}", "{}", path)
@@ -261,7 +272,9 @@ def _fill(path: str) -> str:
 
 _SPEC_OPS = _operations(_collected_openapi())
 _SECURED_OPS = [(m, p) for m, p, op in _SPEC_OPS if op.get("security")]
-_PROTECTED_OPS = [(m, p) for m, p in _SECURED_OPS if (m, _loose(p)) not in SPEC_PUBLIC]
+# D8: the comment list takes an optional token (`isMine`), so a missing one is not a 401.
+D8_PUBLIC = frozenset({("GET", _loose("/api/companions/{postId}/comments"))})
+_PROTECTED_OPS = [(m, p) for m, p in _SECURED_OPS if (m, _loose(p)) not in SPEC_PUBLIC | D8_PUBLIC]
 _SCHEMA_NAMES = sorted(_collected_openapi()["components"]["schemas"])
 
 
@@ -761,12 +774,21 @@ def test_spec_tier01_operation_exists(d6_openapi: dict, method: str, path: str) 
 
 def test_no_operation_outside_spec(d6_openapi: dict) -> None:
     known = {(m, _loose(p)) for m, p, _ in SPEC_TIER01 + SPEC_TIER2} | {
-        (m, _loose(p)) for m, p in BACKEND_EXTRAS
+        (m, _loose(p)) for m, p in BACKEND_EXTRAS | D8_COMPANION_EXTRAS
     }
     extra = sorted(
         _op_id(m, p) for m, p, _ in _operations(d6_openapi) if (m, _loose(p)) not in known
     )
     assert extra == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    sorted(D8_COMPANION_EXTRAS),
+    ids=[_op_id(m, p) for m, p in sorted(D8_COMPANION_EXTRAS)],
+)
+def test_d8_companion_operation_exists(d6_openapi: dict, method: str, path: str) -> None:
+    assert method.lower() in d6_openapi["paths"].get(path, {}), f"{method} {path} missing"
 
 
 def test_operation_ids_are_unique(d6_openapi: dict) -> None:

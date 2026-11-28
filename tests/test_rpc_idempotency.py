@@ -2076,7 +2076,18 @@ def test_rls_is_enabled_on_every_table_created_in_0001() -> None:
         )
     }
     assert set(created) - enabled == set()
-    assert set(_schema()) - enabled == set(), "a table created after 0001 has no RLS"
+    # A table added later enables RLS in its own migration (0007 does).
+    enabled_anywhere = {
+        name.lower()
+        for _, sql in _all_migrations()
+        for name in re.findall(
+            r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:public\.)?(\w+)\s+ENABLE\s+ROW\s+"
+            r"LEVEL\s+SECURITY",
+            sql,
+            re.I,
+        )
+    }
+    assert set(_schema()) - enabled_anywhere == set(), "a table created after 0001 has no RLS"
     for name, sql in _all_migrations():
         assert not re.search(r"DISABLE\s+ROW\s+LEVEL\s+SECURITY", sql, re.I), name
 
