@@ -20,7 +20,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.core.time import parse_datetime, to_kst, to_kst_iso, utcnow
 from app.schemas.participation import Participation, VerifyResponse
-from app.schemas.reward import Badge
+from app.schemas.reward import Badge, EventBrief
 
 EARTH_RADIUS_M = 6_371_000
 
@@ -209,6 +209,15 @@ def verify_participation(
     if not badge_rows:
         raise RuntimeError("participation badge row not found after RPC")
 
+    # The badge names the participation's event, loaded in step 3; reuse that row.
+    badge_row = badge_rows[0]
+    badge_event = (
+        event if badge_row["event_id"] == event["id"] else _get_event(client, badge_row["event_id"])
+    )
+    badge = Badge.from_row(
+        badge_row, event=EventBrief.from_row(badge_event) if badge_event is not None else None
+    )
+
     verified_at = to_kst_iso(verified_rows[0].get("verified_at"))
     if verified_at is None:
         raise RuntimeError("verified_at is empty after RPC")
@@ -220,5 +229,5 @@ def verify_participation(
         status=data["status"],
         distance_meters=round(distance),
         verified_at=verified_at,
-        participation_badge=Badge.from_row(badge_rows[0]),
+        participation_badge=badge,
     )

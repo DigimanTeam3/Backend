@@ -774,8 +774,24 @@ def test_operation_ids_are_unique(d6_openapi: dict) -> None:
     assert sorted({i for i in ids if ids.count(i) > 1 or i is None}, key=str) == []
 
 
+# The one allowed use of the word: the My Page count the frontend reads as
+# `recruitmentCount` (owner decision 2026-11-28), under its wire name and its Python field
+# name. INV-4 forbids the old `/recruitments` API, and a response field is not that API.
+# Only the whole identifier is exempt (any letter case, because the OpenAPI title of the
+# field is `Recruitmentcount`): not a longer name that contains it, and not the name as a
+# path segment or with a hyphenated suffix.
+_ALLOWED_RECRUIT_NAME_RE = re.compile(
+    r"(?<![\w/-])(?:recruitmentcount|recruitment_count)(?![\w/-])"
+)
+
+
+def _mentions_recruit(text: str) -> bool:
+    """True when `text` uses the word anywhere except as one of the two allowed names."""
+    return "recruit" in _ALLOWED_RECRUIT_NAME_RE.sub("", text.lower())
+
+
 def test_openapi_has_no_recruitment_anything(d6_openapi: dict) -> None:
-    assert "recruit" not in json.dumps(d6_openapi).lower()
+    assert not _mentions_recruit(json.dumps(d6_openapi))
 
 
 def test_app_source_has_no_recruitment_path() -> None:
@@ -786,9 +802,78 @@ def test_app_source_has_no_recruitment_path() -> None:
         for lineno, line in enumerate(
             path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1
         )
-        if "recruit" in line.lower()
+        if _mentions_recruit(line)
     ]
     assert hits == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"/api/recruitments"',
+        '"/api/events/{eventId}/recruitments/{id}"',
+        "recruitment",
+        "Recruitment",
+        "class RecruitmentPost(CamelModel):",
+        "recruiter_id: int",
+        '"recruitmentId"',
+        "recruitment_counts: int",
+        '"recruitmentCountTotal"',
+        "my_recruitment_count = 0",
+        '"myRecruitmentCount"',
+        "recruitment_count: int  # recruitment posts",
+        "recruitment_count-posts",
+        "recruitmentcounté",
+        '"/api/recruitment_count"',
+        '"/recruitmentCount/{id}"',
+        '@router.get("/recruitment_count")',
+        '@router.get("/me/recruitmentCount/")',
+    ],
+)
+def test_recruit_check_still_flags_every_other_use_of_the_word(text: str) -> None:
+    """The exemption is the two count names and nothing wider."""
+    assert _mentions_recruit(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"recruitmentCount": {"title": "Recruitmentcount", "type": "integer"}',
+        "    recruitment_count: int",
+        "        recruitment_count=_count(",
+    ],
+)
+def test_recruit_check_allows_only_the_two_count_names(text: str) -> None:
+    assert not _mentions_recruit(text)
+
+
+def test_openapi_recruit_check_fails_on_a_recruitments_path(d6_openapi: dict) -> None:
+    """With the count field present, a `/recruitments` route is still caught."""
+    paths = {**d6_openapi["paths"], "/api/events/{eventId}/recruitments": {}}
+    assert _mentions_recruit(json.dumps({**d6_openapi, "paths": paths}))
+
+
+def test_recruit_exemption_in_app_source_is_the_summary_count_only() -> None:
+    """Every line of app/ that has the word at all, pinned: the `MySummary` field and the
+    one place that fills it. A new use, even of an exempt name, has to be added here."""
+    lines = sorted(
+        (str(path.relative_to(ROOT)), line.strip())
+        for path in (ROOT / "app").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if "recruit" in line.lower()
+    )
+    assert lines == [
+        ("app/api/routes/rewards.py", "recruitment_count=_count("),
+        ("app/schemas/reward.py", "recruitment_count: int"),
+    ]
+
+
+def test_recruit_exemption_is_used_by_one_field_only(d6_openapi: dict) -> None:
+    """The word appears in the OpenAPI document only as the `MySummary` count."""
+    document = json.dumps(d6_openapi)
+    summary = json.dumps(d6_openapi["components"]["schemas"]["MySummary"])
+    assert document.lower().count("recruit") == summary.lower().count("recruit") > 0
 
 
 # ==========================================================================================
@@ -993,6 +1078,9 @@ def d6_world(
             "picture_url": None,
             "bio": "",
             "language": "ja",
+            # NOT NULL in the schema (0001); `GET /me` returns both.
+            "provider": "demo",
+            "created_at": utcnow().isoformat(),
         }
         for user in (1, 2, 3)
     ]

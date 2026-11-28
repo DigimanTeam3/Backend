@@ -21,7 +21,7 @@ from app.schemas.mission import (
     SubmissionProgress,
     SubmissionResponse,
 )
-from app.schemas.reward import Badge, ExperienceCard
+from app.schemas.reward import Badge, EventBrief, ExperienceCard
 from app.services.storage import is_public_storage_url
 
 MAX_SUBMISSION_TEXT = 200  # mission_submissions.text_content is VARCHAR(200)
@@ -39,12 +39,30 @@ _RPC_ERRORS: dict[str, tuple[int, str, str]] = {
 _UNIQUE_VIOLATION = "23505"
 
 
-def build_experience_cards(client: Client, card_rows: list[dict]) -> list[ExperienceCard]:
+def event_briefs_by_id(client: Client, event_ids: list[int]) -> dict[int, EventBrief]:
+    """One `events` query (`in_ id`) mapped to briefs; no query for an empty id list.
+
+    An id with no row is absent from the result: the FK cascades on event delete, so that
+    only happens on a concurrent delete.
+    """
+    if not event_ids:
+        return {}
+    rows = client.table("events").select("*").in_("id", event_ids).execute().data
+    return {row["id"]: EventBrief.from_row(row) for row in rows}
+
+
+def build_experience_cards(
+    client: Client,
+    card_rows: list[dict],
+    *,
+    events: dict[int, EventBrief] | None = None,
+) -> list[ExperienceCard]:
     """Map experience_cards rows to models, in the same order.
 
     One `badges` query (`in_ id` over every participation_badge_id / complete_badge_id
-    that is not None) and one `events` query (`in_ id`, for the titles). Skips a query
-    when its id list is empty.
+    that is not None) and one `events` query (`in_ id`, for the cards' and the badges'
+    events). Skips a query when its id list is empty. `events` holds briefs the caller
+    already loaded; only the ids missing from it are queried.
     """
     badge_ids: list[int] = []
     event_ids: list[int] = []
@@ -57,21 +75,20 @@ def build_experience_cards(client: Client, card_rows: list[dict]) -> list[Experi
         if event_id is not None and event_id not in event_ids:
             event_ids.append(event_id)
 
-    badges: dict[int, Badge] = {}
+    badge_rows: list[dict[str, Any]] = []
     if badge_ids:
-        rows = client.table("badges").select("*").in_("id", badge_ids).execute().data
-        badges = {r["id"]: Badge.from_row(r) for r in rows}
+        badge_rows = client.table("badges").select("*").in_("id", badge_ids).execute().data
+    for badge_row in badge_rows:
+        if badge_row["event_id"] not in event_ids:
+            event_ids.append(badge_row["event_id"])
 
-    events: dict[int, dict[str, Any]] = {}
-    if event_ids:
-        rows = (
-            client.table("events").select("id,title,title_ja").in_("id", event_ids).execute().data
-        )
-        events = {r["id"]: r for r in rows}
+    briefs = dict(events or {})
+    briefs.update(event_briefs_by_id(client, [i for i in event_ids if i not in briefs]))
+    badges = {r["id"]: Badge.from_row(r, event=briefs.get(r["event_id"])) for r in badge_rows}
 
     cards: list[ExperienceCard] = []
     for row in card_rows:
-        event = events.get(row.get("event_id"), {})
+        brief = briefs.get(row.get("event_id"))
         part_id = row.get("participation_badge_id")
         comp_id = row.get("complete_badge_id")
         cards.append(
@@ -79,8 +96,9 @@ def build_experience_cards(client: Client, card_rows: list[dict]) -> list[Experi
                 row,
                 participation_badge=badges.get(part_id) if part_id is not None else None,
                 complete_badge=badges.get(comp_id) if comp_id is not None else None,
-                event_title=event.get("title"),
-                event_title_ja=event.get("title_ja"),
+                event_title=brief.title if brief is not None else None,
+                event_title_ja=brief.title_ja if brief is not None else None,
+                event=brief,
             )
         )
     return cards
@@ -233,15 +251,24 @@ def submit_mission(
         _fetch_by_id(client, "mission_submissions", data["submission_id"])
     )
 
-    complete_badge: Badge | None = None
+    badge_row: dict[str, Any] | None = None
     if data.get("complete_badge_id") is not None:
-        complete_badge = Badge.from_row(_fetch_by_id(client, "badges", data["complete_badge_id"]))
-
+        badge_row = _fetch_by_id(client, "badges", data["complete_badge_id"])
     # R3: returned whenever the RPC returns the id, so later optional submissions repeat it.
-    experience_card: ExperienceCard | None = None
+    card_row: dict[str, Any] | None = None
     if data.get("experience_card_id") is not None:
         card_row = _fetch_by_id(client, "experience_cards", data["experience_card_id"])
-        experience_card = build_experience_cards(client, [card_row])[0]
+
+    # One events query serves the complete badge and the card (both name the mission's event).
+    event_ids = list(dict.fromkeys(r["event_id"] for r in (badge_row, card_row) if r is not None))
+    events = event_briefs_by_id(client, event_ids)
+
+    complete_badge: Badge | None = None
+    if badge_row is not None:
+        complete_badge = Badge.from_row(badge_row, event=events.get(badge_row["event_id"]))
+    experience_card: ExperienceCard | None = None
+    if card_row is not None:
+        experience_card = build_experience_cards(client, [card_row], events=events)[0]
 
     return SubmissionResponse(
         submission=submission,

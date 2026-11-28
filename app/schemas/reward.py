@@ -32,29 +32,6 @@ def badge_image_url(value: str | None) -> str | None:
     return f"{prefix}{value}"
 
 
-class Badge(CamelModel):
-    id: int
-    event_id: int
-    badge_type: Literal["participation", "complete"]
-    badge_name: str
-    badge_name_ja: str
-    badge_image: str | None
-    acquired_at: str
-
-    @classmethod
-    def from_row(cls, row: dict[str, Any]) -> "Badge":
-        return cls(
-            id=row["id"],
-            event_id=row["event_id"],
-            badge_type=row["badge_type"],
-            badge_name=row["badge_name"],
-            badge_name_ja=row["badge_name_ja"],
-            # Stored as `/static/badges/...` (no migration); served under the API prefix.
-            badge_image=badge_image_url(row.get("badge_image")),
-            acquired_at=to_kst_iso(row["acquired_at"]),
-        )
-
-
 class EventBrief(CamelModel):
     """Event summary embedded in `/me` list items (local stand-in for D2's `EventSummary`)."""
 
@@ -81,6 +58,32 @@ class EventBrief(CamelModel):
         )
 
 
+class Badge(CamelModel):
+    id: int
+    event_id: int
+    badge_type: Literal["participation", "complete"]
+    badge_name: str
+    badge_name_ja: str
+    badge_image: str | None
+    acquired_at: str
+    # Added for the frontend (Δ5); null only when the events row was deleted concurrently.
+    event: EventBrief | None = None
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any], *, event: EventBrief | None = None) -> "Badge":
+        return cls(
+            id=row["id"],
+            event_id=row["event_id"],
+            badge_type=row["badge_type"],
+            badge_name=row["badge_name"],
+            badge_name_ja=row["badge_name_ja"],
+            # Stored as `/static/badges/...` (no migration); served under the API prefix.
+            badge_image=badge_image_url(row.get("badge_image")),
+            acquired_at=to_kst_iso(row["acquired_at"]),
+            event=event,
+        )
+
+
 class ExperienceCard(CamelModel):
     id: int
     event_id: int
@@ -96,6 +99,8 @@ class ExperienceCard(CamelModel):
     complete_badge: Badge | None = None
     created_at: str
     updated_at: str
+    # Added for the frontend (Δ5); null only when the events row was deleted concurrently.
+    event: EventBrief | None = None
 
     @classmethod
     def from_row(
@@ -106,6 +111,7 @@ class ExperienceCard(CamelModel):
         complete_badge: Badge | None = None,
         event_title: str | None = None,
         event_title_ja: str | None = None,
+        event: EventBrief | None = None,
     ) -> "ExperienceCard":
         return cls(
             id=row["id"],
@@ -122,6 +128,7 @@ class ExperienceCard(CamelModel):
             complete_badge=complete_badge,
             created_at=to_kst_iso(row["created_at"]),
             updated_at=to_kst_iso(row["updated_at"]),
+            event=event,
         )
 
 
@@ -138,6 +145,12 @@ class UserProfile(CamelModel):
     picture_url: str | None
     bio: str
     language: str
+    # Frontend names (Δ1), returned beside the existing keys with the same values.
+    nickname: str
+    profile_image: str | None
+    # A plain string, so an unexpected stored value cannot turn `/me` into a 500.
+    provider: str
+    created_at: str
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "UserProfile":
@@ -147,6 +160,10 @@ class UserProfile(CamelModel):
             picture_url=row.get("picture_url"),
             bio=row["bio"],
             language=row["language"],
+            nickname=row["display_name"],
+            profile_image=row.get("picture_url"),
+            provider=row["provider"],
+            created_at=to_kst_iso(row["created_at"]),
         )
 
 
@@ -165,6 +182,38 @@ class MySummary(CamelModel):
     badge_count: int
     card_count: int
     companion_count: int
+    # Frontend names (Δ2). The first three repeat the counts above.
+    participated_event_count: int
+    verified_event_count: int
+    experience_card_count: int
+    participation_badge_count: int
+    complete_badge_count: int
+    # Posts the user authored; companion_count counts memberships instead.
+    recruitment_count: int
+
+
+class MyParticipationRecord(CamelModel):
+    """The participations row nested as `participation` in a `/me/participations` item (Δ3)."""
+
+    id: int
+    event_id: int
+    user_id: int
+    status: Literal["joined", "verified", "completed"]
+    verification_method: str | None
+    verified_at: str | None
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> "MyParticipationRecord":
+        return cls(
+            id=row["id"],
+            event_id=row["event_id"],
+            user_id=row["user_id"],
+            status=row["status"],
+            verification_method=row.get("verification_method"),
+            verified_at=to_kst_iso(row.get("verified_at")),
+            created_at=to_kst_iso(row["created_at"]),
+        )
 
 
 class MyParticipationItem(CamelModel):
@@ -174,6 +223,8 @@ class MyParticipationItem(CamelModel):
     verified_at: str | None
     created_at: str
     event: EventBrief
+    # The frontend destructures `{participation, event}` (Δ3); the flat keys stay beside it.
+    participation: MyParticipationRecord
 
     @classmethod
     def from_row(cls, row: dict[str, Any], event: EventBrief) -> "MyParticipationItem":
@@ -184,6 +235,7 @@ class MyParticipationItem(CamelModel):
             verified_at=to_kst_iso(row.get("verified_at")),
             created_at=to_kst_iso(row["created_at"]),
             event=event,
+            participation=MyParticipationRecord.from_row(row),
         )
 
 
@@ -198,6 +250,8 @@ class MyCompanionItem(CamelModel):
     seat: str
     is_author: bool
     event: EventBrief
+    # Frontend name (Δ4), always equal to is_author.
+    is_mine: bool
 
     @classmethod
     def from_row(
@@ -232,4 +286,5 @@ class MyCompanionItem(CamelModel):
             seat=seat,
             is_author=post_row["author_id"] == user_id,
             event=event,
+            is_mine=post_row["author_id"] == user_id,
         )

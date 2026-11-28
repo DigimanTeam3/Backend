@@ -960,7 +960,16 @@ VERIFY_KEYS = {
     "verifiedAt",
     "participationBadge",
 }
-BADGE_KEYS = {"id", "eventId", "badgeType", "badgeName", "badgeNameJa", "badgeImage", "acquiredAt"}
+BADGE_KEYS = {
+    "id",
+    "eventId",
+    "badgeType",
+    "badgeName",
+    "badgeNameJa",
+    "badgeImage",
+    "acquiredAt",
+    "event",
+}
 SUBMISSION_KEYS = {
     "id",
     "missionId",
@@ -969,6 +978,7 @@ SUBMISSION_KEYS = {
     "imageUrl",
     "verificationStatus",
     "submittedAt",
+    "image",
 }
 SUBMISSION_RESPONSE_KEYS = {"submission", "progress", "completeBadge", "experienceCard"}
 SUBMISSION_PROGRESS_KEYS = {"completedRequired", "totalRequired", "isAllCompleted"}
@@ -1002,9 +1012,32 @@ CARD_KEYS = {
     "completeBadge",
     "createdAt",
     "updatedAt",
+    "event",
 }
-PROFILE_KEYS = {"id", "displayName", "pictureUrl", "bio", "language"}
-SUMMARY_KEYS = {"participatedCount", "verifiedCount", "badgeCount", "cardCount", "companionCount"}
+PROFILE_KEYS = {
+    "id",
+    "displayName",
+    "pictureUrl",
+    "bio",
+    "language",
+    "nickname",
+    "profileImage",
+    "provider",
+    "createdAt",
+}
+SUMMARY_KEYS = {
+    "participatedCount",
+    "verifiedCount",
+    "badgeCount",
+    "cardCount",
+    "companionCount",
+    "participatedEventCount",
+    "verifiedEventCount",
+    "experienceCardCount",
+    "participationBadgeCount",
+    "completeBadgeCount",
+    "recruitmentCount",
+}
 PAGE_KEYS = {"items", "page", "size", "total"}
 EVENT_BRIEF_KEYS = {
     "id",
@@ -1016,7 +1049,15 @@ EVENT_BRIEF_KEYS = {
     "startDate",
     "endDate",
 }
-MY_PARTICIPATION_KEYS = {"id", "eventId", "status", "verifiedAt", "createdAt", "event"}
+MY_PARTICIPATION_KEYS = {
+    "id",
+    "eventId",
+    "status",
+    "verifiedAt",
+    "createdAt",
+    "event",
+    "participation",
+}
 MY_COMPANION_KEYS = {
     "id",
     "eventId",
@@ -1028,6 +1069,7 @@ MY_COMPANION_KEYS = {
     "seat",
     "isAuthor",
     "event",
+    "isMine",
 }
 ERROR_KEYS = {"code", "message", "field", "detail"}
 KST_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$")
@@ -1064,7 +1106,8 @@ def wire_badge_image(stored: str | None) -> str | None:
     return stored
 
 
-def badge_json(row: dict[str, Any]) -> dict[str, Any]:
+def badge_json(row: dict[str, Any], fake: FakeSupabase) -> dict[str, Any]:
+    events = fake.rows("events", id=row["event_id"])
     return {
         "id": row["id"],
         "eventId": row["event_id"],
@@ -1073,6 +1116,7 @@ def badge_json(row: dict[str, Any]) -> dict[str, Any]:
         "badgeNameJa": row["badge_name_ja"],
         "badgeImage": wire_badge_image(row["badge_image"]),
         "acquiredAt": to_kst_iso(row["acquired_at"]),
+        "event": event_brief_json(events[0]) if events else None,
     }
 
 
@@ -1085,6 +1129,7 @@ def submission_json(row: dict[str, Any]) -> dict[str, Any]:
         "imageUrl": row["image_url"],
         "verificationStatus": row["verification_status"],
         "submittedAt": to_kst_iso(row["submitted_at"]),
+        "image": row["image_url"],
     }
 
 
@@ -1103,10 +1148,11 @@ def card_json(fake: FakeSupabase, row: dict[str, Any]) -> dict[str, Any]:
         "venue": row["venue"],
         "venueJa": row["venue_ja"],
         "memo": row["memo"],
-        "participationBadge": badge_json(fake.one("badges", id=pb)) if pb else None,
-        "completeBadge": badge_json(fake.one("badges", id=cb)) if cb else None,
+        "participationBadge": badge_json(fake.one("badges", id=pb), fake) if pb else None,
+        "completeBadge": badge_json(fake.one("badges", id=cb), fake) if cb else None,
         "createdAt": to_kst_iso(row["created_at"]),
         "updatedAt": to_kst_iso(row["updated_at"]),
+        "event": event_brief_json(event),
     }
 
 
@@ -2134,6 +2180,7 @@ def test_korec_shinchon_demo_verify_success_test25(
             "badgeNameJa": "参加バッジ",
             "badgeImage": "/api/static/badges/badge-participation.svg",
             "acquiredAt": to_kst_iso(badge["acquired_at"]),
+            "event": event_brief_json(world.korec),
         },
     }
     assert type(body["distanceMeters"]) is int
@@ -3017,6 +3064,7 @@ def test_submission_two_of_two_required_unlocks_badge_and_card(
         "badgeNameJa": "完全制覇バッジ",
         "badgeImage": "/api/static/badges/badge-complete.svg",
         "acquiredAt": to_kst_iso(complete["acquired_at"]),
+        "event": event_brief_json(world.korec),
     }
     assert set(body["experienceCard"]) == CARD_KEYS
     assert body["experienceCard"] == card_json(fake, card)
@@ -3125,6 +3173,12 @@ def test_korec_full_demo_flow(
         "badgeCount": 2,
         "cardCount": 1,
         "companionCount": 0,
+        "participatedEventCount": 1,
+        "verifiedEventCount": 1,
+        "experienceCardCount": 1,
+        "participationBadgeCount": 1,
+        "completeBadgeCount": 1,
+        "recruitmentCount": 0,
     }
     # INV-7: besides the RPCs, the only table write of the whole flow is the create insert.
     assert fake.writes() == [
@@ -3401,6 +3455,10 @@ def test_get_me(api: TestClient, fake: FakeSupabase, world: World) -> None:
         "pictureUrl": "https://profile.line-scdn.net/hana",
         "bio": "안녕하세요",
         "language": "ja",
+        "nickname": "Hana",
+        "profileImage": "https://profile.line-scdn.net/hana",
+        "provider": "demo",
+        "createdAt": to_kst_iso(fake.one("users", id=USER_ME)["created_at"]),
     }
     assert set(response.json()) == PROFILE_KEYS
     # R21 replaces R13: a valid token whose user row is gone is 401, not 404 USER_NOT_FOUND.
@@ -3420,6 +3478,10 @@ def test_patch_me_updates_only_sent_keys(api: TestClient, fake: FakeSupabase, wo
         "pictureUrl": before["picture_url"],
         "bio": before["bio"],
         "language": "ko",
+        "nickname": "하나",
+        "profileImage": before["picture_url"],
+        "provider": before["provider"],
+        "createdAt": to_kst_iso(before["created_at"]),
     }
     (entry,) = fake.entries("update", "users")
     assert set(entry["values"]) == {"display_name", "language", "updated_at"}
@@ -3478,6 +3540,10 @@ def test_patch_me_empty_body_and_missing_user(
         "pictureUrl": before["picture_url"],
         "bio": before["bio"],
         "language": before["language"],
+        "nickname": before["display_name"],
+        "profileImage": before["picture_url"],
+        "provider": before["provider"],
+        "createdAt": to_kst_iso(before["created_at"]),
     }
     assert fake.writes() == []
     assert fake.one("users", id=USER_ME) == before
@@ -3608,6 +3674,12 @@ def test_me_summary_counts(api: TestClient, fake: FakeSupabase, world: World) ->
         "badgeCount": 3,
         "cardCount": 1,
         "companionCount": 3,
+        "participatedEventCount": 3,
+        "verifiedEventCount": 2,
+        "experienceCardCount": 1,
+        "participationBadgeCount": 2,
+        "completeBadgeCount": 1,
+        "recruitmentCount": 1,
     }
     assert set(response.json()) == SUMMARY_KEYS
     empty = api.get("/api/me/summary", headers=auth(USER_THIRD)).json()
@@ -3617,6 +3689,12 @@ def test_me_summary_counts(api: TestClient, fake: FakeSupabase, world: World) ->
         "badgeCount": 0,
         "cardCount": 0,
         "companionCount": 1,
+        "participatedEventCount": 0,
+        "verifiedEventCount": 0,
+        "experienceCardCount": 0,
+        "participationBadgeCount": 0,
+        "completeBadgeCount": 0,
+        "recruitmentCount": 1,
     }
 
 
@@ -3659,6 +3737,15 @@ def test_me_participations_list(api: TestClient, fake: FakeSupabase, world: Worl
             "verifiedAt": to_kst_iso(p["verified_at"]),
             "createdAt": to_kst_iso(p["created_at"]),
             "event": event_brief_json(e),
+            "participation": {
+                "id": p["id"],
+                "eventId": p["event_id"],
+                "userId": p["user_id"],
+                "status": p["status"],
+                "verificationMethod": p["verification_method"],
+                "verifiedAt": to_kst_iso(p["verified_at"]),
+                "createdAt": to_kst_iso(p["created_at"]),
+            },
         }
 
     assert body["items"] == [item(p2, e2), item(p3, e3), item(p1, world.korec)]
@@ -3784,9 +3871,16 @@ def test_me_companions_list(api: TestClient, fake: FakeSupabase, world: World) -
         }
 
     assert body["items"] == [
-        item(posts["closed"], memberCount=2, status="CLOSED", seat="1B", isAuthor=False),
-        item(posts["open"], memberCount=2, status="OPEN", seat="1B", isAuthor=False),
-        item(posts["full"], memberCount=2, status="FULL", seat="1A", isAuthor=True),
+        item(
+            posts["closed"],
+            memberCount=2,
+            status="CLOSED",
+            seat="1B",
+            isAuthor=False,
+            isMine=False,
+        ),
+        item(posts["open"], memberCount=2, status="OPEN", seat="1B", isAuthor=False, isMine=False),
+        item(posts["full"], memberCount=2, status="FULL", seat="1A", isAuthor=True, isMine=True),
     ]
     for it in body["items"]:
         assert set(it) == MY_COMPANION_KEYS
@@ -3830,7 +3924,7 @@ def test_me_badges_list_and_type_filter(api: TestClient, fake: FakeSupabase, wor
     all_ = api.get("/api/me/badges", headers=auth(USER_ME))
     assert all_.status_code == 200, all_.text
     assert all_.json() == {
-        "items": [badge_json(b3), badge_json(b2), badge_json(b1)],
+        "items": [badge_json(b3, fake), badge_json(b2, fake), badge_json(b1, fake)],
         "page": 1,
         "size": 20,
         "total": 3,
@@ -3839,9 +3933,14 @@ def test_me_badges_list_and_type_filter(api: TestClient, fake: FakeSupabase, wor
         assert set(it) == BADGE_KEYS
         assert_kst(it["acquiredAt"])
     part = api.get("/api/me/badges?type=participation", headers=auth(USER_ME)).json()
-    assert part == {"items": [badge_json(b3), badge_json(b1)], "page": 1, "size": 20, "total": 2}
+    assert part == {
+        "items": [badge_json(b3, fake), badge_json(b1, fake)],
+        "page": 1,
+        "size": 20,
+        "total": 2,
+    }
     comp = api.get("/api/me/badges?type=complete", headers=auth(USER_ME)).json()
-    assert comp == {"items": [badge_json(b2)], "page": 1, "size": 20, "total": 1}
+    assert comp == {"items": [badge_json(b2, fake)], "page": 1, "size": 20, "total": 1}
     bad = api.get("/api/me/badges?type=gold", headers=auth(USER_ME))
     assert_error(bad, 400, "VALIDATION_ERROR", field="type")
 
@@ -4107,4 +4206,756 @@ def test_patch_card_empty_body_writes_nothing_r22(
     theirs = _card(fake, USER_OTHER, world.korec, "2026-11-29T10:00:00+09:00")
     other = api.patch(f"/api/experience-cards/{theirs['id']}", json={}, headers=auth(USER_ME))
     assert_error(other, 403, "FORBIDDEN")
+    assert fake.writes() == []
+
+
+# ==========================================================================
+# Frontend compatibility keys (additive)
+#
+# Spec R1 to R8 of the 2026-11-28 compatibility assignment: the backend returns the keys the
+# frontend reads BESIDE the existing ones. Every expected value below comes from the seeded
+# rows (the backing column or count), and every old key keeps its value and its position.
+# ==========================================================================
+
+OLD_BADGE_ORDER = [
+    "id",
+    "eventId",
+    "badgeType",
+    "badgeName",
+    "badgeNameJa",
+    "badgeImage",
+    "acquiredAt",
+]
+OLD_CARD_ORDER = [
+    "id",
+    "eventId",
+    "eventTitle",
+    "eventTitleJa",
+    "eventImage",
+    "userImage",
+    "eventDate",
+    "venue",
+    "venueJa",
+    "memo",
+    "participationBadge",
+    "completeBadge",
+    "createdAt",
+    "updatedAt",
+]
+OLD_PROFILE_ORDER = ["id", "displayName", "pictureUrl", "bio", "language"]
+OLD_SUMMARY_ORDER = [
+    "participatedCount",
+    "verifiedCount",
+    "badgeCount",
+    "cardCount",
+    "companionCount",
+]
+OLD_SUBMISSION_ORDER = [
+    "id",
+    "missionId",
+    "submissionType",
+    "text",
+    "imageUrl",
+    "verificationStatus",
+    "submittedAt",
+]
+OLD_MY_PARTICIPATION_ORDER = ["id", "eventId", "status", "verifiedAt", "createdAt", "event"]
+OLD_MY_COMPANION_ORDER = [
+    "id",
+    "eventId",
+    "intro",
+    "meetAt",
+    "capacity",
+    "memberCount",
+    "status",
+    "seat",
+    "isAuthor",
+    "event",
+]
+NEW_PROFILE_KEYS = {"nickname", "profileImage", "provider", "createdAt"}
+NEW_SUMMARY_KEYS = {
+    "participatedEventCount",
+    "verifiedEventCount",
+    "experienceCardCount",
+    "participationBadgeCount",
+    "completeBadgeCount",
+    "recruitmentCount",
+}
+NESTED_PARTICIPATION_KEYS = {
+    "id",
+    "eventId",
+    "userId",
+    "status",
+    "verificationMethod",
+    "verifiedAt",
+    "createdAt",
+}
+
+
+def assert_old_keys_first(body: dict[str, Any], old: list[str], new: set[str]) -> None:
+    """The existing keys come first in their old order; only the new keys follow them."""
+    keys = list(body)
+    assert keys[: len(old)] == old, keys
+    assert set(keys[len(old) :]) == new, keys
+    assert len(keys) == len(old) + len(new), keys
+
+
+def assert_badge_compat(badge: dict[str, Any], row: dict[str, Any], event: dict[str, Any] | None):
+    """R5 on one wire badge: old keys as before, `event` is the brief of the badge's event."""
+    assert_old_keys_first(badge, OLD_BADGE_ORDER, {"event"})
+    assert badge["id"] == row["id"]
+    assert badge["eventId"] == row["event_id"]
+    assert badge["badgeType"] == row["badge_type"]
+    assert badge["badgeName"] == row["badge_name"]
+    assert badge["badgeNameJa"] == row["badge_name_ja"]
+    assert badge["badgeImage"] == wire_badge_image(row["badge_image"])
+    assert badge["acquiredAt"] == to_kst_iso(row["acquired_at"])
+    if event is None:
+        assert badge["event"] is None
+        return
+    assert event["id"] == row["event_id"]
+    assert badge["event"] == event_brief_json(event)
+    assert set(badge["event"]) == EVENT_BRIEF_KEYS
+    assert_kst(badge["event"]["startDate"])
+    assert_kst(badge["event"]["endDate"])
+
+
+def assert_card_compat(card: dict[str, Any], row: dict[str, Any], fake: FakeSupabase) -> None:
+    """R6 on one wire card: old keys as before, `event` agrees with eventId and the titles."""
+    assert_old_keys_first(card, OLD_CARD_ORDER, {"event"})
+    event = fake.one("events", id=row["event_id"])
+    assert card["event"] == event_brief_json(event)
+    assert set(card["event"]) == EVENT_BRIEF_KEYS
+    assert card["event"]["id"] == card["eventId"] == row["event_id"]
+    assert card["event"]["title"] == card["eventTitle"] == event["title"]
+    assert card["event"]["titleJa"] == card["eventTitleJa"] == event["title_ja"]
+    for key, badge_key in (
+        ("participationBadge", "participation_badge_id"),
+        ("completeBadge", "complete_badge_id"),
+    ):
+        if row[badge_key] is None:
+            assert card[key] is None
+        else:
+            assert_badge_compat(card[key], fake.one("badges", id=row[badge_key]), event)
+
+
+def _drop_event(fake: FakeSupabase, event_id: int) -> None:
+    """A concurrent delete of the events row: rows that point at it are left in place."""
+    fake.tables["events"] = [r for r in fake.tables["events"] if r["id"] != event_id]
+
+
+# ---- R1 /me profile --------------------------------------------------------------------------
+
+
+def _seed_profile_users(fake: FakeSupabase) -> tuple[dict[str, Any], dict[str, Any]]:
+    # provider is taken from the column: the LINE row has no line_user_id and the demo row has
+    # one, so a value derived from line_user_id would come out wrong for both.
+    line_user = fake.seed(
+        "users",
+        provider="line",
+        display_name="라인 사용자",
+        picture_url="https://profile.line-scdn.net/line-user",
+        bio="LINE으로 가입",
+        language="ko",
+        created_at="2026-11-01T09:30:00+00:00",
+    )
+    demo_user = fake.seed(
+        "users",
+        provider="demo",
+        line_user_id="Udemo-has-a-line-id",
+        display_name="デモ",
+        picture_url=None,
+        created_at="2026-10-31T20:15:42+00:00",
+    )
+    return line_user, demo_user
+
+
+def test_compat_get_me_has_frontend_profile_keys(api: TestClient, fake: FakeSupabase) -> None:
+    line_user, demo_user = _seed_profile_users(fake)
+    line = api.get("/api/me", headers=auth(line_user["id"]))
+    assert line.status_code == 200, line.text
+    assert line.json() == {
+        "id": line_user["id"],
+        "displayName": "라인 사용자",
+        "pictureUrl": "https://profile.line-scdn.net/line-user",
+        "bio": "LINE으로 가입",
+        "language": "ko",
+        "nickname": "라인 사용자",
+        "profileImage": "https://profile.line-scdn.net/line-user",
+        "provider": "line",
+        "createdAt": "2026-11-01T18:30:00+09:00",
+    }
+    assert_old_keys_first(line.json(), OLD_PROFILE_ORDER, NEW_PROFILE_KEYS)
+
+    demo = api.get("/api/me", headers=auth(demo_user["id"]))
+    assert demo.status_code == 200, demo.text
+    body = demo.json()
+    assert body["provider"] == "demo"
+    assert body["nickname"] == body["displayName"] == "デモ"
+    assert body["profileImage"] is None and body["pictureUrl"] is None
+    assert body["createdAt"] == "2026-11-01T05:15:42+09:00"
+    assert_kst(body["createdAt"])
+    assert_old_keys_first(body, OLD_PROFILE_ORDER, NEW_PROFILE_KEYS)
+    for absent in ("email", "isAdmin", "is_admin", "lineUserId"):
+        assert absent not in body and absent not in line.json()
+    assert fake.writes() == []
+
+
+def test_compat_patch_me_response_has_frontend_profile_keys(
+    api: TestClient, fake: FakeSupabase
+) -> None:
+    line_user, _ = _seed_profile_users(fake)
+    headers = auth(line_user["id"])
+    renamed = api.patch("/api/me", json={"displayName": "새 이름"}, headers=headers)
+    assert renamed.status_code == 200, renamed.text
+    row = fake.one("users", id=line_user["id"])
+    assert row["display_name"] == "새 이름"
+    assert renamed.json() == {
+        "id": line_user["id"],
+        "displayName": "새 이름",
+        "pictureUrl": row["picture_url"],
+        "bio": row["bio"],
+        "language": row["language"],
+        "nickname": "새 이름",
+        "profileImage": row["picture_url"],
+        "provider": "line",
+        # created_at is not touched by the update; updated_at is not returned.
+        "createdAt": "2026-11-01T18:30:00+09:00",
+    }
+    assert_old_keys_first(renamed.json(), OLD_PROFILE_ORDER, NEW_PROFILE_KEYS)
+
+    cleared = api.patch("/api/me", json={"pictureUrl": None}, headers=headers)
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["pictureUrl"] is None and cleared.json()["profileImage"] is None
+    assert cleared.json()["nickname"] == cleared.json()["displayName"] == "새 이름"
+
+    empty = api.patch("/api/me", json={}, headers=headers)
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["provider"] == "line"
+    assert empty.json()["createdAt"] == "2026-11-01T18:30:00+09:00"
+    for absent in ("email", "isAdmin"):
+        assert absent not in empty.json()
+    # The request body is unchanged: the frontend names are not accepted as input.
+    rejected = api.patch("/api/me", json={"nickname": "x"}, headers=headers)
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["displayName"] == "새 이름"
+
+
+# ---- R2 /me/summary --------------------------------------------------------------------------
+
+
+def test_compat_me_summary_counts_back_each_new_key(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    korec = world.korec
+    events = [korec, *[add_event(fake, title=f"행사 {n}") for n in range(2, 10)]]
+    # 9 participations: 5 joined, 2 verified, 2 completed -> participated 9, verified 4.
+    statuses = ["joined"] * 5 + ["verified"] * 2 + ["completed"] * 2
+    for event, status in zip(events, statuses, strict=True):
+        fake.seed("participations", user_id=USER_ME, event_id=event["id"], status=status)
+    # 6 participation badges: one per verified/completed participation plus two on joined
+    # events, so the badge counts cannot be read off the participation counts.
+    for event in events[3:]:
+        fake.seed("badges", user_id=USER_ME, event_id=event["id"], badge_type="participation")
+    completes = [
+        fake.seed("badges", user_id=USER_ME, event_id=event["id"], badge_type="complete")
+        for event in events[7:]
+    ]
+    # One card for two complete badges.
+    fake.seed(
+        "experience_cards",
+        user_id=USER_ME,
+        event_id=events[7]["id"],
+        complete_badge_id=completes[0]["id"],
+    )
+    # Companions: seed_companions gives USER_ME 3 memberships and 1 authored post; two more
+    # authored posts, each with the author's own seat -> memberships 5, authored posts 3.
+    seed_companions(fake, korec["id"])
+    for intro in ("내가 모집 1", "내가 모집 2"):
+        post = fake.seed(
+            "companion_posts",
+            event_id=events[1]["id"],
+            author_id=USER_ME,
+            intro=intro,
+            meet_at="2099-02-01T12:00:00+09:00",
+            capacity=3,
+        )
+        fake.seed("companion_members", post_id=post["id"], user_id=USER_ME, seat="1A")
+    # Another user's rows of every kind, none of which may be counted for USER_ME.
+    for event in events[:3]:
+        fake.seed("participations", user_id=USER_OTHER, event_id=event["id"], status="completed")
+        fake.seed("badges", user_id=USER_OTHER, event_id=event["id"], badge_type="participation")
+        fake.seed("badges", user_id=USER_OTHER, event_id=event["id"], badge_type="complete")
+        fake.seed("experience_cards", user_id=USER_OTHER, event_id=event["id"])
+
+    me = USER_ME
+    expected_counts = {
+        "participated": len(fake.rows("participations", user_id=me)),
+        "verified": len(
+            [
+                r
+                for r in fake.rows("participations", user_id=me)
+                if r["status"] in ("verified", "completed")
+            ]
+        ),
+        "badges": len(fake.rows("badges", user_id=me)),
+        "participation_badges": len(fake.rows("badges", user_id=me, badge_type="participation")),
+        "complete_badges": len(fake.rows("badges", user_id=me, badge_type="complete")),
+        "cards": len(fake.rows("experience_cards", user_id=me)),
+        "memberships": len(fake.rows("companion_members", user_id=me)),
+        "authored": len(fake.rows("companion_posts", author_id=me)),
+    }
+    # The seed is built so that no two counts coincide by accident.
+    assert expected_counts == {
+        "participated": 9,
+        "verified": 4,
+        "badges": 8,
+        "participation_badges": 6,
+        "complete_badges": 2,
+        "cards": 1,
+        "memberships": 5,
+        "authored": 3,
+    }
+    assert len(set(expected_counts.values())) == len(expected_counts)
+
+    response = api.get("/api/me/summary", headers=auth(USER_ME))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body == {
+        "participatedCount": 9,
+        "verifiedCount": 4,
+        "badgeCount": 8,
+        "cardCount": 1,
+        "companionCount": 5,
+        "participatedEventCount": 9,
+        "verifiedEventCount": 4,
+        "experienceCardCount": 1,
+        "participationBadgeCount": 6,
+        "completeBadgeCount": 2,
+        "recruitmentCount": 3,
+    }
+    assert_old_keys_first(body, OLD_SUMMARY_ORDER, NEW_SUMMARY_KEYS)
+    assert body["participatedEventCount"] == body["participatedCount"]
+    assert body["verifiedEventCount"] == body["verifiedCount"]
+    assert body["experienceCardCount"] == body["cardCount"]
+    assert body["participationBadgeCount"] + body["completeBadgeCount"] == body["badgeCount"]
+    assert body["recruitmentCount"] != body["companionCount"]
+    for key in NEW_SUMMARY_KEYS:
+        assert type(body[key]) is int, key
+
+    # USER_THIRD authored one post (seed_companions "pending") and holds its seat; nothing else.
+    third = api.get("/api/me/summary", headers=auth(USER_THIRD)).json()
+    assert third["recruitmentCount"] == 1 and third["companionCount"] == 1
+    assert third["participationBadgeCount"] == 0 and third["completeBadgeCount"] == 0
+    # USER_OTHER: 3 participation and 3 complete badges, 2 authored posts in seed_companions.
+    other = api.get("/api/me/summary", headers=auth(USER_OTHER)).json()
+    assert other["participationBadgeCount"] == 3
+    assert other["completeBadgeCount"] == 3
+    assert other["recruitmentCount"] == len(fake.rows("companion_posts", author_id=USER_OTHER))
+    assert other["recruitmentCount"] == 2
+    assert fake.writes() == []
+
+
+def test_compat_me_summary_for_a_user_with_no_rows_is_all_zero(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    seed_companions(fake, world.korec["id"])
+    make_verified(fake, USER_ME, world.korec["id"])
+    loner = fake.seed("users", provider="demo", display_name="Loner")
+    body = api.get("/api/me/summary", headers=auth(loner["id"])).json()
+    assert body == dict.fromkeys(OLD_SUMMARY_ORDER + sorted(NEW_SUMMARY_KEYS), 0)
+
+
+# ---- R3 /me/participations -------------------------------------------------------------------
+
+
+def test_compat_me_participations_nest_the_participation_row(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    e2 = add_event(fake, title="두 번째", title_ja=None, image_url=None)
+    verified = fake.seed(
+        "participations",
+        user_id=USER_ME,
+        event_id=world.korec["id"],
+        status="verified",
+        verification_method="gps",
+        verified_at="2026-11-27T03:04:05+00:00",
+        created_at="2026-11-27T01:00:00+00:00",
+    )
+    joined = fake.seed(
+        "participations",
+        user_id=USER_ME,
+        event_id=e2["id"],
+        created_at="2026-11-26T01:00:00+00:00",
+    )
+    fake.seed("participations", user_id=USER_OTHER, event_id=e2["id"], status="verified")
+    response = api.get("/api/me/participations", headers=auth(USER_ME))
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert [i["id"] for i in items] == [verified["id"], joined["id"]]
+    first, second = items
+    assert first["participation"] == {
+        "id": verified["id"],
+        "eventId": world.korec["id"],
+        "userId": USER_ME,
+        "status": "verified",
+        "verificationMethod": "gps",
+        "verifiedAt": "2026-11-27T12:04:05+09:00",
+        "createdAt": "2026-11-27T10:00:00+09:00",
+    }
+    assert second["participation"] == {
+        "id": joined["id"],
+        "eventId": e2["id"],
+        "userId": USER_ME,
+        "status": "joined",
+        "verificationMethod": None,
+        "verifiedAt": None,
+        "createdAt": "2026-11-26T10:00:00+09:00",
+    }
+    for item, row, event in ((first, verified, world.korec), (second, joined, e2)):
+        assert_old_keys_first(item, OLD_MY_PARTICIPATION_ORDER, {"participation"})
+        assert set(item["participation"]) == NESTED_PARTICIPATION_KEYS
+        # The flat fields stay beside the nested object with the same values.
+        assert item["id"] == item["participation"]["id"] == row["id"]
+        assert item["eventId"] == item["participation"]["eventId"] == row["event_id"]
+        assert item["status"] == item["participation"]["status"] == row["status"]
+        assert item["verifiedAt"] == item["participation"]["verifiedAt"]
+        assert item["createdAt"] == item["participation"]["createdAt"]
+        assert item["event"] == event_brief_json(event)
+    assert_kst(first["participation"]["verifiedAt"])
+
+
+# ---- R4 /me/companions -----------------------------------------------------------------------
+
+
+def test_compat_me_companions_is_mine_equals_is_author(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    posts = seed_companions(fake, world.korec["id"])
+    items = api.get("/api/me/companions", headers=auth(USER_ME)).json()["items"]
+    by_id = {i["id"]: i for i in items}
+    assert set(by_id) == {posts["full"]["id"], posts["open"]["id"], posts["closed"]["id"]}
+    for item in items:
+        assert_old_keys_first(item, OLD_MY_COMPANION_ORDER, {"isMine"})
+        assert type(item["isMine"]) is bool
+        assert item["isMine"] == item["isAuthor"]
+        row = fake.one("companion_posts", id=item["id"])
+        assert item["isMine"] is (row["author_id"] == USER_ME)
+    assert by_id[posts["full"]["id"]]["isMine"] is True  # authored
+    assert by_id[posts["open"]["id"]]["isMine"] is False  # joined
+    assert by_id[posts["closed"]["id"]]["isMine"] is False  # joined
+    # The same post seen by its other member is not theirs.
+    theirs = api.get("/api/me/companions", headers=auth(USER_OTHER)).json()["items"]
+    full_for_other = next(i for i in theirs if i["id"] == posts["full"]["id"])
+    assert full_for_other["isMine"] is False and full_for_other["isAuthor"] is False
+    open_for_other = next(i for i in theirs if i["id"] == posts["open"]["id"])
+    assert open_for_other["isMine"] is True and open_for_other["isAuthor"] is True
+
+
+# ---- R5 Badge.event --------------------------------------------------------------------------
+
+
+def test_compat_me_badges_carry_their_own_event(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    e2 = add_event(fake, title="다른 행사", title_ja=None, venue_name_ja=None, image_url=None)
+    on_korec = fake.seed(
+        "badges",
+        user_id=USER_ME,
+        event_id=world.korec["id"],
+        badge_type="participation",
+        badge_name="참여 뱃지",
+        badge_name_ja="参加バッジ",
+        badge_image="/static/badges/badge-participation.svg",
+        acquired_at="2026-11-26T10:00:00+09:00",
+    )
+    on_e2 = fake.seed(
+        "badges",
+        user_id=USER_ME,
+        event_id=e2["id"],
+        badge_type="complete",
+        acquired_at="2026-11-27T10:00:00+09:00",
+    )
+    response = api.get("/api/me/badges", headers=auth(USER_ME))
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert [i["id"] for i in items] == [on_e2["id"], on_korec["id"]]
+    assert_badge_compat(items[0], on_e2, e2)
+    assert_badge_compat(items[1], on_korec, world.korec)
+    # Each badge gets its own event's brief, not another badge's.
+    assert items[0]["event"]["id"] == e2["id"] and items[0]["event"]["titleJa"] is None
+    assert items[0]["event"]["venueNameJa"] is None and items[0]["event"]["imageUrl"] is None
+    assert items[1]["event"]["id"] == world.korec["id"]
+    assert items[1]["event"]["titleJa"] == KOREC_TITLE_JA
+    assert items[1]["event"]["startDate"] == to_kst_iso(KOREC_START)
+
+
+def test_compat_verify_participation_badge_carries_event(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    eid = world.korec["id"]
+    part = fake.seed("participations", user_id=USER_ME, event_id=eid)
+    response = verify(api, part["id"], NEAR_LAT, NEAR_LNG, NEAR_ACC)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == VERIFY_KEYS
+    badge = fake.one("badges", user_id=USER_ME, event_id=eid, badge_type="participation")
+    assert_badge_compat(body["participationBadge"], badge, world.korec)
+    assert body["participationBadge"]["event"]["id"] == body["eventId"] == eid
+
+
+def test_compat_submission_complete_badge_and_card_carry_event(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    eid = world.korec["id"]
+    make_verified(fake, USER_ME, eid)
+    url = storage_url("uploads/1/0b5e6a52-3f56-4c47-9a39-2d6f9d1a7c11.jpg")
+    assert (
+        submit(api, world.photo["id"], {"submissionType": "photo", "imageUrl": url}).status_code
+        == 201
+    )
+    response = submit(api, world.text["id"], {"submissionType": "text", "text": "끝!"})
+    assert response.status_code == 201, response.text
+    body = response.json()
+    complete = fake.one("badges", user_id=USER_ME, event_id=eid, badge_type="complete")
+    card = fake.one("experience_cards", user_id=USER_ME, event_id=eid)
+    # R5: completeBadge.event.
+    assert_badge_compat(body["completeBadge"], complete, world.korec)
+    # R6: experienceCard.event, the field the completion screen reads right away.
+    assert_card_compat(body["experienceCard"], card, fake)
+    assert body["experienceCard"]["event"]["id"] == eid
+    assert body["experienceCard"]["completeBadge"] == body["completeBadge"]
+    assert body["experienceCard"]["participationBadge"]["event"] == event_brief_json(world.korec)
+
+
+# ---- R6 ExperienceCard.event -----------------------------------------------------------------
+
+
+def test_compat_card_list_get_and_patch_carry_event(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    e2 = add_event(fake, title="제목만 있는 행사", title_ja=None)
+    on_korec = _card(fake, USER_ME, world.korec, "2026-11-28T10:00:00+09:00", memo="첫 카드")
+    on_e2 = _card(fake, USER_ME, e2, "2026-11-29T10:00:00+09:00")
+    _card(fake, USER_OTHER, e2, "2026-11-29T11:00:00+09:00")
+
+    listing = api.get("/api/me/experience-cards", headers=auth(USER_ME))
+    assert listing.status_code == 200, listing.text
+    items = listing.json()["items"]
+    assert [i["id"] for i in items] == [on_e2["id"], on_korec["id"]]
+    assert_card_compat(items[0], on_e2, fake)
+    assert_card_compat(items[1], on_korec, fake)
+    assert items[0]["event"]["titleJa"] is None and items[0]["eventTitleJa"] is None
+    assert items[1]["event"]["titleJa"] == items[1]["eventTitleJa"] == KOREC_TITLE_JA
+
+    fetched = api.get(f"/api/experience-cards/{on_e2['id']}", headers=auth(USER_ME))
+    assert fetched.status_code == 200, fetched.text
+    assert_card_compat(fetched.json(), on_e2, fake)
+    assert fetched.json() == items[0]
+
+    patched = api.patch(
+        f"/api/experience-cards/{on_korec['id']}", json={"memo": "수정"}, headers=auth(USER_ME)
+    )
+    assert patched.status_code == 200, patched.text
+    row = fake.one("experience_cards", id=on_korec["id"])
+    assert patched.json()["memo"] == row["memo"] == "수정"
+    assert_card_compat(patched.json(), row, fake)
+    assert patched.json()["event"] == event_brief_json(world.korec)
+
+
+def test_compat_card_without_badges_still_carries_event(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    card = fake.seed("experience_cards", user_id=USER_ME, event_id=world.korec["id"])
+    response = api.get(f"/api/experience-cards/{card['id']}", headers=auth(USER_ME))
+    assert response.status_code == 200, response.text
+    assert_card_compat(response.json(), card, fake)
+    assert response.json()["participationBadge"] is None
+    assert response.json()["completeBadge"] is None
+
+
+def test_compat_event_is_null_only_when_the_events_row_is_gone(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    gone = add_event(fake, title="곧 삭제될 행사")
+    kept = _card(fake, USER_ME, world.korec, "2026-11-28T10:00:00+09:00")
+    orphan = _card(fake, USER_ME, gone, "2026-11-29T10:00:00+09:00")
+    _drop_event(fake, gone["id"])
+
+    cards = api.get("/api/me/experience-cards", headers=auth(USER_ME))
+    assert cards.status_code == 200, cards.text
+    by_id = {c["id"]: c for c in cards.json()["items"]}
+    # The card is not dropped and no brief is made up for it.
+    assert set(by_id) == {kept["id"], orphan["id"]}
+    assert_card_compat(by_id[kept["id"]], kept, fake)
+    lost = by_id[orphan["id"]]
+    assert_old_keys_first(lost, OLD_CARD_ORDER, {"event"})
+    assert lost["event"] is None
+    assert lost["eventId"] == gone["id"]
+    for key, column in (
+        ("participationBadge", "participation_badge_id"),
+        ("completeBadge", "complete_badge_id"),
+    ):
+        assert_badge_compat(lost[key], fake.one("badges", id=orphan[column]), None)
+    single = api.get(f"/api/experience-cards/{orphan['id']}", headers=auth(USER_ME))
+    assert single.status_code == 200, single.text
+    assert single.json()["event"] is None
+
+    badges = api.get("/api/me/badges", headers=auth(USER_ME))
+    assert badges.status_code == 200, badges.text
+    body = badges.json()
+    assert body["total"] == len(fake.rows("badges", user_id=USER_ME)) == 4
+    for item in body["items"]:
+        row = fake.one("badges", id=item["id"])
+        expected = world.korec if row["event_id"] == world.korec["id"] else None
+        assert_badge_compat(item, row, expected)
+    assert sum(item["event"] is None for item in body["items"]) == 2
+
+
+# ---- R7 MissionSubmission.image --------------------------------------------------------------
+
+
+def test_compat_missions_list_my_submission_image(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    eid = world.korec["id"]
+    make_verified(fake, USER_ME, eid)
+    url = storage_url("uploads/1/p.jpg")
+    photo_sub = fake.seed(
+        "mission_submissions",
+        mission_id=world.photo["id"],
+        user_id=USER_ME,
+        submission_type="photo",
+        image_url=url,
+    )
+    text_sub = fake.seed(
+        "mission_submissions",
+        mission_id=world.text["id"],
+        user_id=USER_ME,
+        submission_type="text",
+        text_content="소감",
+    )
+    body = api.get(f"/api/events/{eid}/missions", headers=auth(USER_ME)).json()
+    subs = {i["id"]: i["mySubmission"] for i in body["items"]}
+    photo, text = subs[world.photo["id"]], subs[world.text["id"]]
+    assert subs[world.optional["id"]] is None
+    for wire, row in ((photo, photo_sub), (text, text_sub)):
+        assert_old_keys_first(wire, OLD_SUBMISSION_ORDER, {"image"})
+        assert wire["image"] == wire["imageUrl"] == row["image_url"]
+        assert wire["id"] == row["id"] and wire["text"] == row["text_content"]
+    assert photo["image"] == url
+    assert text["image"] is None and text["imageUrl"] is None
+
+
+def test_compat_submission_response_image(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    make_verified(fake, USER_ME, world.korec["id"])
+    url = storage_url("uploads/1/0b5e6a52-3f56-4c47-9a39-2d6f9d1a7c11.jpg")
+    photo = submit(api, world.photo["id"], {"submissionType": "photo", "imageUrl": url})
+    assert photo.status_code == 201, photo.text
+    sub = photo.json()["submission"]
+    assert_old_keys_first(sub, OLD_SUBMISSION_ORDER, {"image"})
+    assert sub["image"] == sub["imageUrl"] == url
+    assert sub == submission_json(fake.one("mission_submissions", id=sub["id"]))
+
+    text = submit(api, world.text["id"], {"submissionType": "text", "text": "좋았다"})
+    assert text.status_code == 201, text.text
+    sub = text.json()["submission"]
+    assert_old_keys_first(sub, OLD_SUBMISSION_ORDER, {"image"})
+    assert sub["image"] is None and sub["imageUrl"] is None
+    assert sub["text"] == "좋았다"
+
+
+# ---- R8 /me/badges?badgeType= ----------------------------------------------------------------
+
+
+def _seed_badge_kinds(fake: FakeSupabase, world: World) -> tuple[list[int], list[int]]:
+    e2, e3 = add_event(fake), add_event(fake, title="세 번째")
+    part = [
+        fake.seed(
+            "badges",
+            user_id=USER_ME,
+            event_id=event["id"],
+            badge_type="participation",
+            acquired_at=at,
+        )
+        for event, at in (
+            (world.korec, "2026-11-26T10:00:00+09:00"),
+            (e2, "2026-11-27T10:00:00+09:00"),
+            (e3, "2026-11-28T10:00:00+09:00"),
+        )
+    ]
+    comp = fake.seed(
+        "badges",
+        user_id=USER_ME,
+        event_id=world.korec["id"],
+        badge_type="complete",
+        acquired_at="2026-11-26T12:00:00+09:00",
+    )
+    fake.seed("badges", user_id=USER_OTHER, event_id=e2["id"], badge_type="complete")
+    return [b["id"] for b in reversed(part)], [comp["id"]]
+
+
+def test_compat_badge_type_alias_filters_like_type(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    part_ids, comp_ids = _seed_badge_kinds(fake, world)
+    headers = auth(USER_ME)
+    for kind, ids in (("participation", part_ids), ("complete", comp_ids)):
+        by_type = api.get(f"/api/me/badges?type={kind}", headers=headers)
+        by_alias = api.get(f"/api/me/badges?badgeType={kind}", headers=headers)
+        assert by_alias.status_code == 200, by_alias.text
+        assert [i["id"] for i in by_alias.json()["items"]] == ids
+        assert by_alias.json()["total"] == len(ids)
+        assert {i["badgeType"] for i in by_alias.json()["items"]} == {kind}
+        assert by_alias.json() == by_type.json()
+    paged = api.get("/api/me/badges?badgeType=participation&page=2&size=2", headers=headers)
+    assert paged.json() == {
+        "items": [badge_json(fake.one("badges", id=part_ids[2]), fake)],
+        "page": 2,
+        "size": 2,
+        "total": 3,
+    }
+
+
+def test_compat_type_wins_over_badge_type(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    part_ids, comp_ids = _seed_badge_kinds(fake, world)
+    headers = auth(USER_ME)
+    both = api.get("/api/me/badges?type=complete&badgeType=participation", headers=headers)
+    assert both.status_code == 200, both.text
+    assert [i["id"] for i in both.json()["items"]] == comp_ids
+    assert both.json()["total"] == 1
+    reverse = api.get("/api/me/badges?badgeType=complete&type=participation", headers=headers)
+    assert [i["id"] for i in reverse.json()["items"]] == part_ids
+    assert reverse.json()["total"] == 3
+
+
+def test_compat_no_badge_filter_is_unfiltered(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    part_ids, comp_ids = _seed_badge_kinds(fake, world)
+    body = api.get("/api/me/badges", headers=auth(USER_ME)).json()
+    assert body["total"] == 4
+    assert {i["id"] for i in body["items"]} == set(part_ids + comp_ids)
+
+
+def test_compat_invalid_badge_type_is_400_like_invalid_type(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    _seed_badge_kinds(fake, world)
+    headers = auth(USER_ME)
+    by_type = api.get("/api/me/badges?type=gold", headers=headers)
+    type_body = assert_error(by_type, 400, "VALIDATION_ERROR", field="type")
+    by_alias = api.get("/api/me/badges?badgeType=gold", headers=headers)
+    alias_body = assert_error(by_alias, 400, "VALIDATION_ERROR", field="badgeType")
+    assert set(alias_body) == set(type_body)
+    # The alias is validated like `type` itself: an empty value, and an invalid value beside
+    # a valid `type`, are refused too ("type wins" is about two valid values).
+    empty = api.get("/api/me/badges?badgeType=", headers=headers)
+    assert_error(empty, 400, "VALIDATION_ERROR", field="badgeType")
+    beside_type = api.get("/api/me/badges?type=participation&badgeType=gold", headers=headers)
+    assert_error(beside_type, 400, "VALIDATION_ERROR", field="badgeType")
     assert fake.writes() == []

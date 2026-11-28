@@ -20,6 +20,8 @@ class MissionSubmission(CamelModel):
     image_url: str | None
     verification_status: Literal["approved", "pending", "rejected"]
     submitted_at: str
+    # Frontend name (Δ6), always equal to image_url.
+    image: str | None
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "MissionSubmission":
@@ -32,6 +34,7 @@ class MissionSubmission(CamelModel):
             image_url=row.get("image_url"),
             verification_status=row["verification_status"],
             submitted_at=to_kst_iso(row["submitted_at"]),
+            image=row.get("image_url"),
         )
 
 

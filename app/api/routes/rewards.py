@@ -27,7 +27,7 @@ from app.schemas.reward import (
     UserProfile,
     UserProfileUpdate,
 )
-from app.services.missions import build_experience_cards
+from app.services.missions import build_experience_cards, event_briefs_by_id
 from app.services.storage import is_public_storage_url
 
 router = APIRouter(tags=["rewards"])
@@ -112,10 +112,7 @@ def _get_owned_card_row(client: Client, card_id: int, user_id: int) -> dict[str,
 
 
 def _events_by_id(client: Client, event_ids: list[int]) -> dict[int, EventBrief]:
-    if not event_ids:
-        return {}
-    rows = client.table("events").select("*").in_("id", event_ids).execute().data
-    return {row["id"]: EventBrief.from_row(row) for row in rows}
+    return event_briefs_by_id(client, event_ids)
 
 
 def _unique(values: list[Any]) -> list[Any]:
@@ -157,13 +154,27 @@ def get_my_summary(user_id: CurrentUser, supabase: SupabaseDep) -> MySummary:
     def counted(table: str) -> Any:
         return supabase.table(table).select("id", count="exact").eq("user_id", user_id)
 
+    # The existing counts run first and in their old order; the frontend names reuse them.
+    participated = _count(counted("participations"))
+    verified = _count(counted("participations").in_("status", ["verified", "completed"]))
+    badges = _count(counted("badges"))
+    cards = _count(counted("experience_cards"))
+    # L8/R6: accepted seats only (the author holds seat 1A); requests are not counted.
+    companions = _count(counted("companion_members"))
     return MySummary(
-        participated_count=_count(counted("participations")),
-        verified_count=_count(counted("participations").in_("status", ["verified", "completed"])),
-        badge_count=_count(counted("badges")),
-        card_count=_count(counted("experience_cards")),
-        # L8/R6: accepted seats only (the author holds seat 1A); requests are not counted.
-        companion_count=_count(counted("companion_members")),
+        participated_count=participated,
+        verified_count=verified,
+        badge_count=badges,
+        card_count=cards,
+        companion_count=companions,
+        participated_event_count=participated,
+        verified_event_count=verified,
+        experience_card_count=cards,
+        participation_badge_count=_count(counted("badges").eq("badge_type", "participation")),
+        complete_badge_count=_count(counted("badges").eq("badge_type", "complete")),
+        recruitment_count=_count(
+            supabase.table("companion_posts").select("id", count="exact").eq("author_id", user_id)
+        ),
     )
 
 
@@ -251,12 +262,20 @@ def list_my_badges(
     badge_type: Annotated[Literal["participation", "complete"] | None, Query(alias="type")] = None,
     page: PageQuery = 1,
     size: SizeQuery = 20,
+    # The frontend sends `badgeType` (M5); `type` wins when both are given.
+    badge_type_alias: Annotated[
+        Literal["participation", "complete"] | None, Query(alias="badgeType")
+    ] = None,
 ) -> PageResponse[Badge]:
+    if badge_type is None:
+        badge_type = badge_type_alias
     filters: list[tuple[str, Any]] = [("user_id", user_id)]
     if badge_type is not None:
         filters.append(("badge_type", badge_type))
     rows, total = _fetch_page(supabase, "badges", filters, ["acquired_at", "id"], page, size)
-    items = [Badge.from_row(row) for row in rows]
+    events = _events_by_id(supabase, _unique([row["event_id"] for row in rows]))
+    # Never drop a badge: its event is null only after a concurrent event delete.
+    items = [Badge.from_row(row, event=events.get(row["event_id"])) for row in rows]
     return PageResponse(items=items, page=page, size=size, total=total)
 
 
