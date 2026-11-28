@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     openai_transcribe_model: str = "gpt-4o-mini-transcribe"
 
+    # D9 new-event LINE alerts (empty token = push step skipped, rows still written)
+    line_messaging_channel_access_token: str = ""
+    frontend_base_url: str = "https://digiman-frontend.vercel.app"
+    alert_max_per_user: int = 3
+    alert_max_per_run: int = 50
+
     # Check-in tuning
     default_verification_radius_m: int = 300
     max_location_accuracy_m: int = 200
