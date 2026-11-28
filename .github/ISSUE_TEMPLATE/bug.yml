@@ -1,0 +1,18 @@
+name: 버그 제보
+description: API·데이터·배포에서 기대와 다르게 동작하는 문제
+type: Bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: observed
+    attributes:
+      label: 재현 방법과 실제 결과
+      description: 환경, 커밋, API 경로, 상태 코드 또는 화면을 적어 주세요. 토큰과 개인정보는 지워 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 기대 결과
+    validations:
+      required: true
