@@ -9,7 +9,8 @@ Steps, each reporting its counts:
 3. when `SEOUL_OPEN_API_KEY` is set: the Seoul OA-2269 reservation feed
    (`source='seoul_reservation'`)
 4. the popup-map-kr pop-up store feed, no key (`source='popup_map_kr'`)
-5. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
+5. when `TOUR_API_KEY` is set: KTO TourAPI Japanese festivals in Seoul (`source='kto_tour'`)
+6. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
    of every ingested source that have none
 
 Every step has a `--skip-*` flag, and `--dry-run` writes nothing in any of them.
@@ -28,7 +29,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.time import KST, now_kst
 from app.db.supabase import get_supabase
-from pipelines import popup_ingest, seoul_ingest, seoul_reservation_ingest
+from pipelines import popup_ingest, seoul_ingest, seoul_reservation_ingest, tour_ingest
 from pipelines.seoul_ingest import TRANSLATE_DEFAULT_LIMIT, SeoulApiError
 
 DEMO_SOURCE = "seed"
@@ -113,6 +114,7 @@ TRANSLATE_SOURCES: tuple[str, ...] = (
     seoul_ingest.SOURCE,
     seoul_reservation_ingest.SOURCE,
     popup_ingest.SOURCE,
+    tour_ingest.SOURCE,
 )
 
 EXIT_OK = 0
@@ -173,6 +175,7 @@ def _secrets(settings: Settings) -> tuple[str, ...]:
         settings.supabase_service_role_key,
         settings.supabase_anon_key,
         settings.seoul_open_api_key,
+        settings.tour_api_key,
         settings.openai_api_key,
     )
 
@@ -215,8 +218,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Seed the KOREC Shinchon demo event and its two missions, then ingest Seoul "
             "cultural events and Seoul reservation programmes (when SEOUL_OPEN_API_KEY is "
-            "set) and pop-up stores, and add Japanese titles (when OPENAI_API_KEY is set). "
-            "Safe to run again."
+            "set), pop-up stores, Korea Tourism festivals in Japanese (when TOUR_API_KEY is "
+            "set), and add Japanese titles (when OPENAI_API_KEY is set). Safe to run again."
         ),
     )
     parser.add_argument(
@@ -229,6 +232,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--skip-popup", action="store_true", help="do not fetch the popup-map-kr feed"
+    )
+    parser.add_argument(
+        "--skip-tour", action="store_true", help="do not fetch KTO TourAPI festivals"
     )
     parser.add_argument(
         "--skip-translate", action="store_true", help="do not translate titles to Japanese"
@@ -331,11 +337,26 @@ def _ingest_popup(client: Any, args: argparse.Namespace) -> None:
     )
 
 
+def _ingest_tour(client: Any, settings: Settings, args: argparse.Namespace) -> None:
+    items = tour_ingest.fetch_festivals(settings.tour_api_key, max_rows=args.max_rows)
+    events, stats = tour_ingest.transform_items(items, include_ended=args.include_ended)
+    summary = tour_ingest.format_stats(stats)
+    if args.dry_run:
+        unique = len(seoul_ingest.dedupe_events(events))
+        print(f"kto tour (dry run): {summary} would_write={unique}")
+        return
+    counts = seoul_ingest.upsert_events(client, events)
+    print(
+        f"kto tour: {summary} duplicates={counts['duplicates']} "
+        f"inserted={counts['inserted']} updated={counts['updated']}"
+    )
+
+
 def _step(name: str, action: Any, settings: Settings) -> bool:
     """Run one ingest step. Returns False, after one error line, when it failed."""
     try:
         action()
-    except (SeoulApiError, popup_ingest.PopupApiError) as exc:
+    except (SeoulApiError, popup_ingest.PopupApiError, tour_ingest.TourApiError) as exc:
         _error(f"{name} failed: {seoul_ingest.redact(str(exc), *_secrets(settings))}")
         return False
     except Exception as exc:
@@ -403,7 +424,15 @@ def _run(args: argparse.Namespace) -> int:
     elif not _step("popup ingest", lambda: _ingest_popup(client, args), settings):
         exit_code = EXIT_FAILED
 
-    # 5. Japanese titles. This step never fails the run.
+    # 5. KTO TourAPI festivals in Japanese.
+    if args.skip_tour:
+        print("kto tour: skipped (--skip-tour)")
+    elif not settings.tour_api_key:
+        print("kto tour: skipped (TOUR_API_KEY is not set)")
+    elif not _step("kto tour", lambda: _ingest_tour(client, settings, args), settings):
+        exit_code = EXIT_FAILED
+
+    # 6. Japanese titles. This step never fails the run.
     if args.skip_translate or args.translate_limit == 0:
         print("ja translation: skipped")
     elif not settings.openai_api_key:

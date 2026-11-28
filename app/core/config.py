@@ -48,6 +48,7 @@ class Settings(BaseSettings):
 
     # External APIs
     seoul_open_api_key: str = ""
+    tour_api_key: str = ""  # data.go.kr key for KTO TourAPI (JpnService2); empty = step skipped
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_transcribe_model: str = "gpt-4o-mini-transcribe"

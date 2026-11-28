@@ -15,12 +15,21 @@ import pytest
 
 from app.core.config import get_settings
 from app.core.time import KST
-from pipelines import popup_ingest, run_seed, seoul_ingest, seoul_reservation_ingest
+from pipelines import (
+    popup_ingest,
+    run_seed,
+    seoul_ingest,
+    seoul_reservation_ingest,
+    tour_ingest,
+)
 from tests.test_rpc_idempotency import _FakeSupabase
 
 NOW = datetime(2026, 11, 28, 15, 0, tzinfo=KST)
 _CLIENT_INIT = httpx.Client.__init__
 FAKE_SEOUL_KEY = "d7-fake-seoul-key-0123456789abcdef"
+# data.go.kr keys hold `+`, `/` and `=`; the portal also shows a URL-encoded copy.
+FAKE_TOUR_KEY = "d7FakeTour+Key/0123456789=="
+FAKE_TOUR_KEY_ENCODED = "d7FakeTour%2BKey%2F0123456789%3D%3D"
 
 # Settings that would reach a real service. The worktree `.env` is read even after
 # `delenv`, so each one is set to "" instead.
@@ -223,6 +232,8 @@ def _seoul_transport(
             seen.append(str(request.url))
         if request.url.host == "shynewsky.github.io":
             return httpx.Response(200, json=pages.get("popup", _popup_payload([])))
+        if request.url.host == "apis.data.go.kr" and "tour" in pages:
+            return httpx.Response(200, json=pages["tour"], request=request)
         if request.url.host != "openapi.seoul.go.kr":
             raise httpx.ConnectError("network access is blocked in this test", request=request)
         service = request.url.path.split("/")[3]
@@ -415,6 +426,213 @@ def test_popup_fetch_errors_are_short_and_retried(monkeypatch: pytest.MonkeyPatc
 
 
 # --------------------------------------------------------------------------
+# KTO TourAPI JpnService2 searchFestival2 (not yet run against the live API)
+# --------------------------------------------------------------------------
+
+
+def _tour_item(**overrides: Any) -> dict[str, Any]:
+    """Fields of the published searchFestival2 response schema (data.go.kr Swagger)."""
+    item = {
+        "contentid": "2786391",
+        "contenttypeid": "85",
+        "title": "ソウル・ランタンフェスティバル",
+        "addr1": "ソウル特別市 中区 世宗大路 110",
+        "addr2": "清渓川一帯",
+        "zipcode": "04524",
+        "tel": "02-2133-0000",
+        "eventstartdate": "20261120",
+        "eventenddate": "20261214",
+        "firstimage": "https://tong.visitkorea.or.kr/cms/resource/1.jpg",
+        "firstimage2": "https://tong.visitkorea.or.kr/cms/resource/1_s.jpg",
+        "cpyrhtDivCd": "Type3",
+        "mapx": "126.9779",
+        "mapy": "37.5663",
+        "mlevel": "6",
+        "lDongRegnCd": "11",
+        "lDongSignguCd": "140",
+        "lclsSystm1": "EV",
+        "lclsSystm2": "EV01",
+        "lclsSystm3": "EV010100",
+        "createdtime": "20261001000000",
+        "modifiedtime": "20261101000000",
+    }
+    item.update(overrides)
+    return item
+
+
+def _tour_payload(items: Any, total: int | None = None) -> dict[str, Any]:
+    count = total if total is not None else (len(items) if isinstance(items, list) else 1)
+    return {
+        "response": {
+            "header": {"resultCode": "0000", "resultMsg": "OK"},
+            "body": {
+                "items": {"item": items} if items != "" else "",
+                "numOfRows": 100,
+                "pageNo": 1,
+                "totalCount": count,
+            },
+        }
+    }
+
+
+def test_tour_item_maps_japanese_text_and_district() -> None:
+    event = tour_ingest.parse_item(_tour_item(), now=NOW)
+    assert event is not None
+    assert (event["source"], event["external_id"]) == ("kto_tour", "2786391")
+    assert event["title"] == event["title_ja"] == "ソウル・ランタンフェスティバル"
+    assert event["address_ja"] == "ソウル特別市 中区 世宗大路 110 清渓川一帯"
+    assert event["venue_name_ja"] == "清渓川一帯"
+    assert event["category"] == "festival"
+    assert (event["lat"], event["lng"]) == (37.5663, 126.9779)
+    assert (event["region"], event["area"]) == ("중구", "jongno-jung")
+    assert event["start_date"] == "2026-11-20T00:00:00+09:00"
+    assert event["end_date"] == "2026-12-14T23:59:59+09:00"
+    assert event["is_free"] is False and event["fee_ja"] == popup_ingest.FEE_UNKNOWN_JA
+
+    # No district code: the Japanese address names the district.
+    by_address = tour_ingest.parse_item(_tour_item(lDongSignguCd="", addr1="ソウル 麻浦区"))
+    assert by_address is not None and by_address["region"] == "마포구"
+    assert tour_ingest.parse_item(_tour_item(eventstartdate="2026-11-20")) is None
+
+
+def test_tour_filters_seoul_ended_and_coordinates() -> None:
+    items = [
+        _tour_item(),
+        _tour_item(contentid="2", lDongRegnCd="26"),  # Busan
+        _tour_item(contentid="3", eventenddate="20261127"),
+        _tour_item(contentid="4", mapx="37.5663", mapy="126.9779"),  # swapped
+        _tour_item(contentid="5", mapx="129.07", mapy="35.17"),
+        _tour_item(contentid="", title="no id"),
+    ]
+    events, stats = tour_ingest.transform_items(items, now=NOW)
+    assert [event["external_id"] for event in events] == ["2786391", "4", "5"]
+    assert stats == {
+        "fetched": 6,
+        "dropped": 1,
+        "outside_seoul": 1,
+        "ended": 1,
+        "without_coords": 1,
+        "parsed": 3,
+    }
+    assert (events[1]["lat"], events[1]["lng"]) == (37.5663, 126.9779)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (_tour_payload([_tour_item(), _tour_item(contentid="2")]), (2, 2)),
+        (_tour_payload(_tour_item()), (1, 1)),  # one result comes as an object
+        (_tour_payload("", total=0), (0, 0)),  # no result: `items` is ""
+    ],
+)
+def test_tour_page_parser_is_tolerant(payload: dict[str, Any], expected: tuple[int, int]) -> None:
+    total, items = tour_ingest.parse_page(payload, FAKE_TOUR_KEY)
+    assert (total, len(items)) == expected
+
+
+def _tour_client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_tour_fetch_sends_the_documented_parameters_with_the_decoded_key() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_tour_payload([_tour_item()]), request=request)
+
+    with _tour_client(handler) as client:
+        items = tour_ingest.fetch_festivals(
+            FAKE_TOUR_KEY_ENCODED, start_date=NOW.date(), client=client
+        )
+    assert len(items) == 1
+    (request,) = seen
+    assert str(request.url).startswith(
+        "https://apis.data.go.kr/B551011/JpnService2/searchFestival2?"
+    )
+    assert dict(request.url.params) == {
+        "serviceKey": FAKE_TOUR_KEY,
+        "MobileOS": "ETC",
+        "MobileApp": "DigiMan",
+        "_type": "json",
+        "eventStartDate": "20261128",
+        "lDongRegnCd": "11",
+        "numOfRows": "100",
+        "pageNo": "1",
+    }
+
+
+def test_tour_fetch_pages_until_total() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["pageNo"])
+        items = [_tour_item(contentid=f"{page}-{n}") for n in range(2 if page < 3 else 1)]
+        return httpx.Response(200, json=_tour_payload(items, total=5), request=request)
+
+    with _tour_client(handler) as client:
+        items = tour_ingest.fetch_festivals(FAKE_TOUR_KEY, client=client, page_size=2)
+    assert [item["contentid"] for item in items] == ["1-0", "1-1", "2-0", "2-1", "3-0"]
+
+
+_GATEWAY_401 = (
+    '{"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"errMsg": '
+    '"SERVICE_KEY_IS_NOT_REGISTERED_ERROR", "returnAuthMsg": "x", "returnReasonCode": "30"}}}'
+)
+_GATEWAY_XML = (
+    "<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>SERVICE ERROR</errMsg>"
+    "<returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>"
+)
+_ECHOED_KEY = (
+    '{"response": {"header": {"resultCode": "10", "resultMsg": "INVALID ' + FAKE_TOUR_KEY + '"}}}'
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "content_type", "code"),
+    [
+        (401, _GATEWAY_401, "application/json", "30"),
+        (200, _GATEWAY_XML, "text/xml", "22"),
+        (200, _ECHOED_KEY, "application/json", "10"),
+    ],
+)
+def test_tour_errors_carry_the_code_and_never_the_key(
+    status: int, body: str, content_type: str, code: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"content-type": content_type}
+        return httpx.Response(status, text=body, headers=headers, request=request)
+
+    with _tour_client(handler) as client, pytest.raises(tour_ingest.TourApiError) as caught:
+        tour_ingest.fetch_festivals(FAKE_TOUR_KEY_ENCODED, client=client)
+    assert caught.value.code == code
+    text = str(caught.value)
+    for secret in (FAKE_TOUR_KEY, FAKE_TOUR_KEY_ENCODED, "d7FakeTour"):
+        assert secret not in text
+
+
+def test_tour_network_failure_names_no_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"cannot reach {request.url}", request=request)
+
+    monkeypatch.setattr(tour_ingest.time, "sleep", lambda _seconds: None)
+    with _tour_client(handler) as client, pytest.raises(tour_ingest.TourApiError) as caught:
+        tour_ingest.fetch_festivals(FAKE_TOUR_KEY, client=client)
+    assert str(caught.value) == "NETWORK: request failed after 3 attempts (ConnectError)"
+
+
+def test_tour_without_key_raises_before_any_request() -> None:
+    with pytest.raises(tour_ingest.TourApiError, match="NO_KEY"):
+        tour_ingest.fetch_festivals("  ")
+
+
+def test_tour_upsert_twice_inserts_nothing_the_second_time(db: _FakeSupabase) -> None:
+    items = [_tour_item(), _tour_item(contentid="2", title="第二の祭り")]
+    first = seoul_ingest.upsert_events(db, tour_ingest.transform_items(items, now=NOW)[0])
+    second = seoul_ingest.upsert_events(db, tour_ingest.transform_items(items, now=NOW)[0])
+    assert first["inserted"] == 2 and second == {"inserted": 0, "updated": 2, "duplicates": 0}
+    assert all(row["title_ja"] for row in _events(db, "kto_tour"))
+
+
+# --------------------------------------------------------------------------
 # run_seed: steps, skips, dry run, translation sources, secret hygiene
 # --------------------------------------------------------------------------
 
@@ -462,7 +680,7 @@ def test_run_seed_runs_reservation_after_culture_and_is_idempotent(
     db: _FakeSupabase,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _set_env(monkeypatch, SEOUL_OPEN_API_KEY=FAKE_SEOUL_KEY)
+    _set_env(monkeypatch, SEOUL_OPEN_API_KEY=FAKE_SEOUL_KEY, TOUR_API_KEY=FAKE_TOUR_KEY)
     rows = [
         _reservation_row(SVCOPNENDDT="2099-11-30 00:00:00.0"),
         _reservation_row(SVCID="PAID", SVCNM="유료", PAYATNM="유료"),
@@ -473,6 +691,7 @@ def test_run_seed_runs_reservation_after_culture_and_is_idempotent(
         "popup": _popup_payload(
             [_popup_record(period={"start": "2026-11-19", "end": "2099-12-03"})]
         ),
+        "tour": _tour_payload([_tour_item(eventenddate="20991214")]),
     }
     _patch_http(monkeypatch, _seoul_transport(pages))
 
@@ -486,11 +705,15 @@ def test_run_seed_runs_reservation_after_culture_and_is_idempotent(
     assert lines[2].startswith("seoul reservation: fetched=2 ") and "paid=1" in lines[2]
     assert "inserted=1 updated=0" in lines[2]
     assert lines[3].startswith("popup ingest: fetched=1 ") and "inserted=1 updated=0" in lines[3]
-    assert lines[4].startswith("ja translation: skipped")
+    assert lines[4].startswith("kto tour: fetched=1 ") and "inserted=1 updated=0" in lines[4]
+    assert lines[5].startswith("ja translation: skipped")
     again = second.out.splitlines()
-    assert again[2].endswith("inserted=0 updated=1") and again[3].endswith("inserted=0 updated=1")
+    assert all(line.endswith("inserted=0 updated=1") for line in again[2:5])
     assert len(_events(db, "seoul_reservation")) == 1
     assert len(_events(db, "popup_map_kr")) == 1
+    assert len(_events(db, "kto_tour")) == 1
+    everything = first.out + first.err + second.out + second.err
+    assert FAKE_TOUR_KEY not in everything and FAKE_TOUR_KEY_ENCODED not in everything
     assert FAKE_SEOUL_KEY not in first.out + first.err + second.out + second.err
 
 
@@ -500,12 +723,14 @@ def test_run_seed_skip_flags_and_missing_key(
     assert seeded("--skip-translate") == run_seed.EXIT_OK
     out = capsys.readouterr().out
     assert "seoul reservation: skipped (SEOUL_OPEN_API_KEY is not set)" in out
+    assert "kto tour: skipped (TOUR_API_KEY is not set)" in out
 
-    argv = ("--skip-seoul", "--skip-reservation", "--skip-popup", "--skip-translate")
+    argv = ("--skip-seoul", "--skip-reservation", "--skip-popup", "--skip-tour", "--skip-translate")
     assert seeded(*argv) == run_seed.EXIT_OK
     out = capsys.readouterr().out
     assert "seoul reservation: skipped (--skip-reservation)" in out
     assert "popup ingest: skipped (--skip-popup)" in out
+    assert "kto tour: skipped (--skip-tour)" in out
     assert [row["source"] for row in db.rows("events")] == ["seed"]
 
 
@@ -515,17 +740,19 @@ def test_run_seed_dry_run_writes_nothing(
     db: _FakeSupabase,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _set_env(monkeypatch, SEOUL_OPEN_API_KEY=FAKE_SEOUL_KEY)
+    _set_env(monkeypatch, SEOUL_OPEN_API_KEY=FAKE_SEOUL_KEY, TOUR_API_KEY=FAKE_TOUR_KEY)
     pages = {
         "culturalEventInfo": _culture_payload(),
         "ListPublicReservationCulture": _reservation_payload([_reservation_row()]),
         "popup": _popup_payload([_popup_record()]),
+        "tour": _tour_payload([_tour_item()]),
     }
     _patch_http(monkeypatch, _seoul_transport(pages))
     assert seeded("--dry-run", "--skip-translate") == run_seed.EXIT_OK
     out = capsys.readouterr().out
     assert "seoul reservation (dry run): fetched=1 " in out and "would_write=1" in out
     assert "popup ingest (dry run): fetched=1 " in out
+    assert "kto tour (dry run): fetched=1 " in out and "would_write=1" in out
     assert db.rows("events") == []
 
 
@@ -550,7 +777,9 @@ def test_run_seed_reservation_failure_is_one_redacted_line(
 
 
 def test_translation_selects_untranslated_rows_of_the_new_sources() -> None:
-    assert {"seoul_culture", "seoul_reservation", "popup_map_kr"} <= set(run_seed.TRANSLATE_SOURCES)
+    assert {"seoul_culture", "seoul_reservation", "popup_map_kr", "kto_tour"} <= set(
+        run_seed.TRANSLATE_SOURCES
+    )
 
     db = _FakeSupabase()
     events, _ = seoul_reservation_ingest.transform_rows(

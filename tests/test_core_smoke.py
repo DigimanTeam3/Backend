@@ -471,7 +471,13 @@ def test_seed_demo_twice_is_idempotent() -> None:
 
 
 # Every step of run_seed that can reach the network.
-RUN_SEED_OFFLINE_FLAGS = ["--skip-seoul", "--skip-reservation", "--skip-popup", "--skip-translate"]
+RUN_SEED_OFFLINE_FLAGS = [
+    "--skip-seoul",
+    "--skip-reservation",
+    "--skip-popup",
+    "--skip-tour",
+    "--skip-translate",
+]
 
 
 def test_run_seed_without_supabase_exits_not_configured(capsys: pytest.CaptureFixture[str]) -> None:
