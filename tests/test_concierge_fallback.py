@@ -1382,7 +1382,7 @@ def test_messages_speaking_is_grounded_in_db_rows(
         {"role": "assistant", "content": "どんなイベントがいいですか？"},
     ]
 
-    response = _ask(client, "今週末、一人でも行けるイベントある？", history)
+    response = _ask(client, "一人でも行けるイベントある？", history)
 
     assert response.status_code == 200, response.text
     body = response.json()
@@ -1422,7 +1422,7 @@ def test_messages_speaking_is_grounded_in_db_rows(
     assert body["events"][1]["event"]["title"] == "KOREC 신촌 데모 페스티벌"
 
     # Seam inputs: the user's text and history, KST today, and only the DB rows.
-    assert extraction[0]["text"] == "今週末、一人でも行けるイベントある？"
+    assert extraction[0]["text"] == "一人でも行けるイベントある？"
     assert [turn.role for turn in extraction[0]["history"]] == ["user", "assistant"]
     assert extraction[0]["today"] in {today, _today()}
     assert [event.id for event in recommendation[0]["events"]] == [1, 2, 4]
@@ -1769,7 +1769,8 @@ def test_messages_weekend_free_exhibition_question_is_answered(
         returns=_draft("今週末は無料の展示があります。", {4: "無料で見られます"}),
     )
 
-    body = _ask(client, "今週末、無料で行ける展示はありますか").json()
+    # No relative date word (it would set the dates itself): the model's window is used.
+    body = _ask(client, "無料で行ける展示はありますか").json()
 
     _assert_speaking(body, [4])
     assert all(item["event"]["isFree"] for item in body["events"])
@@ -4569,3 +4570,121 @@ def test_compat_notification_errors_are_unchanged_and_checked_first(
     # The extra lookups run only after the ownership check has passed.
     assert fake_db.queries_for("events") == []
     assert fake_db.queries_for("saved_conditions") == []
+
+
+# --------------------------------------------------------------------------
+# Relative dates come from the rule table on the model path too (2026-11-29)
+# --------------------------------------------------------------------------
+
+_SUN = date(2026, 11, 29)
+_SAT = date(2026, 11, 28)
+_WED = date(2026, 11, 25)
+_WRONG = {"dateFrom": "2026-12-03", "dateTo": "2026-12-04"}  # what the live model returned
+
+
+def _ask_on(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    day: date,
+    text: str,
+    **extracted: Any,
+) -> dict[str, Any]:
+    """`POST /messages` on `day` (KST) with the model faked to return `extracted`."""
+    monkeypatch.setattr(
+        _svc(), "now_kst", lambda: datetime(day.year, day.month, day.day, 12, tzinfo=KST)
+    )
+    _patch_seam(monkeypatch, "request_extraction", returns=_extracted(**extracted))
+    _patch_seam(monkeypatch, "request_recommendation", raises=TimeoutError())
+    response = _ask(client, text)
+    assert response.status_code == 200, response.text
+    return response.json()["filters"]
+
+
+def _dates(filters: dict[str, Any]) -> tuple[str | None, str | None]:
+    return filters["dateFrom"], filters["dateTo"]
+
+
+@pytest.mark.parametrize(
+    ("text", "day", "expected"),
+    [
+        (
+            "今週末、新村で日韓カルチャー体験できるフェスに行きたい",
+            _SUN,
+            ("2026-11-29", "2026-11-29"),
+        ),
+        ("今週末、無料で行ける展示はありますか", _SUN, ("2026-11-29", "2026-11-29")),
+        ("이번 주말 신촌에서 한일 컬처 축제 추천해줘", _SUN, ("2026-11-29", "2026-11-29")),
+        (
+            "今週末、新村で日韓カルチャー体験できるフェスに行きたい",
+            _SAT,
+            ("2026-11-28", "2026-11-29"),
+        ),
+        ("이번 주말 신촌에서 한일 컬처 축제 추천해줘", _SAT, ("2026-11-28", "2026-11-29")),
+        ("今週末、無料で行ける展示はありますか", _WED, ("2026-11-28", "2026-11-29")),
+        ("이번주말 전시 알려줘", _WED, ("2026-11-28", "2026-11-29")),
+        ("今日、新村で行けるイベントはありますか", _SUN, ("2026-11-29", "2026-11-29")),
+        ("오늘 갈 수 있는 전시", _SUN, ("2026-11-29", "2026-11-29")),
+        ("明日行ける展示を教えて", _SUN, ("2026-11-30", "2026-11-30")),
+        ("내일 공연 있어?", _WED, ("2026-11-26", "2026-11-26")),
+        ("今週の展示", _WED, ("2026-11-25", "2026-11-29")),
+        ("이번 주 축제", _WED, ("2026-11-25", "2026-11-29")),
+        ("来週の公演", _SUN, ("2026-11-30", "2026-12-06")),
+        ("다음 주 축제 추천", _WED, ("2026-11-30", "2026-12-06")),
+    ],
+)
+def test_relative_date_word_overrides_the_model_dates(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    text: str,
+    day: date,
+    expected: tuple[str, str],
+) -> None:
+    filters = _ask_on(client, monkeypatch, day, text, category="festival", **_WRONG)
+    assert _dates(filters) == expected
+    assert filters["category"] == "festival"  # the other filters stay the model's
+    fallback = _svc().fallback_filters(text, day)
+    assert (fallback.date_from, fallback.date_to) == expected  # same dates on both paths
+
+
+def test_text_without_relative_word_keeps_the_model_dates(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    filters = _ask_on(client, monkeypatch, _SUN, "12月3日と4日に行ける展示", **_WRONG)
+    assert _dates(filters) == ("2026-12-03", "2026-12-04")
+
+
+def test_no_relative_word_and_no_model_dates_stays_null(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    filters = _ask_on(client, monkeypatch, _SUN, "新村で行ける展示", category="exhibition")
+    assert _dates(filters) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "週末じゃなくてもいいので無料の展示",
+        "무료한 주말",
+        "今週末、無料で行ける展示はありますか",
+        "新村で行ける展示",
+        "12月3日に行きたい",
+    ],
+)
+@pytest.mark.parametrize("day", [_SUN, _SAT, _WED])
+def test_model_path_and_fallback_give_the_same_relative_dates(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    text: str,
+    day: date,
+) -> None:
+    """Whatever the rule table makes of a wording, both paths make the same of it."""
+    rule = _svc().relative_date_range(text, day)
+    fallback = _svc().fallback_filters(text, day)
+    model = _ask_on(client, monkeypatch, day, text)  # the model gives no dates
+    expected = (rule[0].isoformat(), rule[1].isoformat()) if rule else (None, None)
+    assert (fallback.date_from, fallback.date_to) == expected
+    assert _dates(model) == expected

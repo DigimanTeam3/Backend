@@ -1062,17 +1062,36 @@ def _date_range(word: str, today: date) -> tuple[date, date]:
     return sunday + timedelta(days=1), sunday + timedelta(days=7)  # next_week
 
 
+def relative_date_range(text: str, today: date) -> tuple[date, date] | None:
+    """The dates of the first relative date word in `text` (`_DATE_ALIASES` order), or None.
+
+    Both paths use it: the model is not trusted with date arithmetic. Free words are
+    blanked first, so 무료한 주말 ("a boring weekend") reads as 주말 on both paths.
+    """
+    _, rest = _strip_free(text)
+    for word, aliases in _DATE_ALIASES:
+        if any(alias in rest for alias in aliases):
+            return _date_range(word, today)
+    return None
+
+
+def with_relative_dates(filters: ConciergeFilters, text: str, today: date) -> ConciergeFilters:
+    """Model path: a relative date word in the user's text replaces the model's dates."""
+    found = relative_date_range(text, today)
+    if found is None:
+        return filters
+    return filters.model_copy(
+        update={"date_from": found[0].isoformat(), "date_to": found[1].isoformat()}
+    )
+
+
 def fallback_filters(text: str, today: date) -> ConciergeFilters:
     """Filters built from `text` alone with alias tables; never asks a question.
 
     Free words are blanked first, so they never become keywords (see `free_requested`).
     """
     _, rest = _strip_free(text)
-    date_from = date_to = None
-    for word, aliases in _DATE_ALIASES:
-        if any(alias in rest for alias in aliases):
-            date_from, date_to = _date_range(word, today)
-            break
+    date_from, date_to = relative_date_range(text, today) or (None, None)
     for _, aliases in _DATE_ALIASES:
         for alias in sorted(aliases, key=len, reverse=True):
             rest = rest.replace(alias, " ")
@@ -1250,7 +1269,7 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     try:
         extracted = await _within_budget(lambda: request_extraction(text, history, today), deadline)
         extracted = ExtractedConditions.model_validate(extracted, from_attributes=True)
-        filters = normalize_extraction(extracted)
+        filters = with_relative_dates(normalize_extraction(extracted), text, today)
         # A free word is never a keyword (the model may add it, or its Korean translation).
         # Whether the filter applies is decided from the user's own words (`_wants_free`).
         _, keywords = split_free_keywords(filters.keywords)
