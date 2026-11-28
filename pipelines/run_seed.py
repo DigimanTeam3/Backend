@@ -77,8 +77,8 @@ DEMO_EVENT: dict[str, Any] = {
     "description_ja": (
         "KOREC新村で開催される日韓カルチャー交流＆ハッカソン現地体験デモイベントです。"
     ),
-    "lat": 37.5582,
-    "lng": 126.9370,
+    "lat": 37.558514,
+    "lng": 126.939060,
     "verification_radius": 500,
     "organizer": "KOREC / DigiMan Team 3",
 }

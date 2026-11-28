@@ -5,9 +5,16 @@ mission schemas import them from here. Timestamps go out as KST ISO-8601 strings
 """
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field
+from pydantic import (
+    AliasChoices,
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    field_validator,
+)
 
 from app.core.config import get_settings
 from app.core.time import as_utc, parse_datetime, to_kst_iso
@@ -84,6 +91,58 @@ class Badge(CamelModel):
         )
 
 
+# D10: a badge sticker on the card, its centre as fractions of the card box. Stickers may
+# hang over the edge, hence the margin of half a card on each side.
+STICKER_COORD_MIN = -0.5
+STICKER_COORD_MAX = 1.5
+STICKER_MAX_ITEMS = 10
+STICKER_DECIMALS = 4
+
+
+class StickerPlacement(CamelModel):
+    """`{ type, x, y }`. The frontend's note calls the type `badgeType`; `type` wins."""
+
+    type: Literal["participation", "complete"] = Field(
+        validation_alias=AliasChoices("type", "badgeType")
+    )
+    x: float = Field(ge=STICKER_COORD_MIN, le=STICKER_COORD_MAX, allow_inf_nan=False)
+    y: float = Field(ge=STICKER_COORD_MIN, le=STICKER_COORD_MAX, allow_inf_nan=False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _plain_number(cls, value: Any) -> Any:
+        """A JSON number only: no numeric string, no boolean."""
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("must be a number")
+        return value
+
+    @field_validator("x", "y")
+    @classmethod
+    def _round(cls, value: float) -> float:
+        return round(value, STICKER_DECIMALS)
+
+
+def _check_placements(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+    """Report every problem at `stickerPlacements` itself, not at a nested item key."""
+    try:
+        placements = handler(value)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(part) for part in first["loc"])
+        raise ValueError(f"{where}: {first['msg']}" if where else first["msg"]) from None
+    if placements is None:
+        return None
+    if len(placements) > STICKER_MAX_ITEMS:
+        raise ValueError(f"at most {STICKER_MAX_ITEMS} placements")
+    types = [placement.type for placement in placements]
+    if len(types) != len(set(types)):
+        raise ValueError("at most one placement per badge type")
+    return placements
+
+
+StickerPlacements = Annotated[list[StickerPlacement] | None, WrapValidator(_check_placements)]
+
+
 class ExperienceCard(CamelModel):
     id: int
     event_id: int
@@ -101,6 +160,8 @@ class ExperienceCard(CamelModel):
     updated_at: str
     # Added for the frontend (Δ5); null only when the events row was deleted concurrently.
     event: EventBrief | None = None
+    # D10: null when never saved; the frontend then places the stickers itself.
+    sticker_placements: list[StickerPlacement] | None = None
 
     @classmethod
     def from_row(
@@ -124,6 +185,7 @@ class ExperienceCard(CamelModel):
             venue=row["venue"],
             venue_ja=row.get("venue_ja"),
             memo=row["memo"],
+            sticker_placements=row.get("sticker_placements"),
             participation_badge=participation_badge,
             complete_badge=complete_badge,
             created_at=to_kst_iso(row["created_at"]),
@@ -137,6 +199,8 @@ class ExperienceCardUpdate(CamelModel):
 
     memo: str | None = Field(None, max_length=500)
     user_image: str | None = None
+    # A list replaces the stored one, `null` clears it, a missing key keeps it.
+    sticker_placements: StickerPlacements = None
 
 
 class UserProfile(CamelModel):

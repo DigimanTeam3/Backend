@@ -460,7 +460,8 @@ def test_seed_demo_twice_is_idempotent() -> None:
 
     (event,) = db.tables["events"]
     assert event["external_id"] == "demo-korec-shinchon-2026"
-    assert (event["lat"], event["lng"], event["verification_radius"]) == (37.5582, 126.9370, 500)
+    assert (event["lat"], event["lng"]) == (37.558514, 126.939060)
+    assert event["verification_radius"] == 500
     assert event["start_date"].startswith("2026-11-26") and event["end_date"].startswith(
         "2026-12-05"
     )
@@ -627,7 +628,7 @@ def test_rpc_functions_and_demo_seed_present() -> None:
     ):
         assert fn in rpc
     seed = (MIGRATIONS / "0003_seed_korec_demo.sql").read_text(encoding="utf-8")
-    assert "demo-korec-shinchon-2026" in seed and "37.5582" in seed and "126.937" in seed
+    assert "demo-korec-shinchon-2026" in seed and "37.558514" in seed and "126.939060" in seed
 
 
 def test_no_forbidden_stack_in_dependencies() -> None:

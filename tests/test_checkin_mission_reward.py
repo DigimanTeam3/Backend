@@ -42,6 +42,7 @@ from app.core.security import create_access_token
 from app.core.time import to_kst_iso
 from app.db.supabase import get_supabase
 from app.schemas.reward import Badge
+from app.services.missions import build_experience_cards
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "supabase" / "migrations"
@@ -192,6 +193,29 @@ def parse_bucket() -> tuple[int, tuple[str, ...]]:
 
 
 SCHEMA = parse_schema(SCHEMA_SQL)
+
+
+def add_later_columns(schema: dict[str, TableDef]) -> None:
+    """Columns that later migrations add with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`."""
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if path.name.startswith("0001"):
+            continue
+        sql = _strip_sql_comments(path.read_text(encoding="utf-8"))
+        for table, line in re.findall(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS ([^;]+);", sql):
+            col = _COLUMN_RE.match(line.strip())
+            assert col and table in schema, f"{path.name}: cannot parse {line!r}"
+            sql_type = col.group(2)
+            schema[table].columns[col.group(1)] = ColumnDef(
+                name=col.group(1),
+                sql_type="VARCHAR" if sql_type.startswith("VARCHAR") else sql_type,
+                length=int(col.group(3)) if col.group(3) else None,
+                not_null="NOT NULL" in line,
+                default=_parse_default(None),
+                references=None,
+            )
+
+
+add_later_columns(SCHEMA)
 RPC_SIGNATURES = parse_rpc_signatures(RPC_SQL)
 BUCKET_LIMIT, BUCKET_MIME_TYPES = parse_bucket()
 BUCKET = "digiman-media"
@@ -1008,6 +1032,7 @@ CARD_KEYS = {
     "venue",
     "venueJa",
     "memo",
+    "stickerPlacements",
     "participationBadge",
     "completeBadge",
     "createdAt",
@@ -1148,6 +1173,7 @@ def card_json(fake: FakeSupabase, row: dict[str, Any]) -> dict[str, Any]:
         "venue": row["venue"],
         "venueJa": row["venue_ja"],
         "memo": row["memo"],
+        "stickerPlacements": row["sticker_placements"],
         "participationBadge": badge_json(fake.one("badges", id=pb), fake) if pb else None,
         "completeBadge": badge_json(fake.one("badges", id=cb), fake) if cb else None,
         "createdAt": to_kst_iso(row["created_at"]),
@@ -1194,7 +1220,7 @@ _seed_values = re.search(r"VALUES \((.*?)\n\)\nON CONFLICT", SEED_SQL, flags=re.
 assert _seed_values, "cannot find the KOREC VALUES block in 0003_seed_korec_demo.sql"
 _seed_dates = re.findall(r"'(\d{4}-\d{2}-\d{2}T[0-9:]+\+09:00)'", _seed_values.group(1))
 KOREC_START, KOREC_END = _seed_dates[0], _seed_dates[1]
-KOREC_LAT, KOREC_LNG, KOREC_RADIUS = 37.5582, 126.9370, 500
+KOREC_LAT, KOREC_LNG, KOREC_RADIUS = 37.558514, 126.939060, 500
 KOREC_TITLE = "신촌 한일 컬처 데모 페스타"
 KOREC_TITLE_JA = "新村・日韓カルチャー体験フェスタ"
 KOREC_VENUE = "KOREC 신촌"
@@ -1455,9 +1481,9 @@ def upload(
     )
 
 
-# A point about 120 m north of the KOREC venue and an unusual accuracy (INV-6 markers).
+# A point about 160 m northwest of the KOREC venue and an unusual accuracy (INV-6 markers).
 NEAR_LAT, NEAR_LNG, NEAR_ACC = 37.559281, 126.937513, 17.83
-FAR_LAT, FAR_LNG = 37.571946, 126.961377  # about 2.6 km away
+FAR_LAT, FAR_LNG = 37.571946, 126.961377  # about 2.5 km away
 LOW_ACC = 231.77
 
 
@@ -1901,7 +1927,7 @@ def test_fake_seed_matches_the_korec_migration() -> None:
     block = _seed_values.group(1)
     for literal in (KOREC_TITLE, KOREC_TITLE_JA, KOREC_VENUE, KOREC_VENUE_JA):
         assert f"'{literal}'" in block
-    assert re.search(r"\b37\.5582,\s*126\.9370,\s*500,", block)
+    assert re.search(r"\b37\.558514,\s*126\.939060,\s*500,", block)
 
 
 # ==========================================================================
@@ -4226,6 +4252,8 @@ OLD_BADGE_ORDER = [
     "badgeImage",
     "acquiredAt",
 ]
+# Keys added after the first frontend release: `event` (R6), `stickerPlacements` (D10).
+NEW_CARD_KEYS = {"event", "stickerPlacements"}
 OLD_CARD_ORDER = [
     "id",
     "eventId",
@@ -4322,7 +4350,7 @@ def assert_badge_compat(badge: dict[str, Any], row: dict[str, Any], event: dict[
 
 def assert_card_compat(card: dict[str, Any], row: dict[str, Any], fake: FakeSupabase) -> None:
     """R6 on one wire card: old keys as before, `event` agrees with eventId and the titles."""
-    assert_old_keys_first(card, OLD_CARD_ORDER, {"event"})
+    assert_old_keys_first(card, OLD_CARD_ORDER, NEW_CARD_KEYS)
     event = fake.one("events", id=row["event_id"])
     assert card["event"] == event_brief_json(event)
     assert set(card["event"]) == EVENT_BRIEF_KEYS
@@ -4789,7 +4817,7 @@ def test_compat_event_is_null_only_when_the_events_row_is_gone(
     assert set(by_id) == {kept["id"], orphan["id"]}
     assert_card_compat(by_id[kept["id"]], kept, fake)
     lost = by_id[orphan["id"]]
-    assert_old_keys_first(lost, OLD_CARD_ORDER, {"event"})
+    assert_old_keys_first(lost, OLD_CARD_ORDER, NEW_CARD_KEYS)
     assert lost["event"] is None
     assert lost["eventId"] == gone["id"]
     for key, column in (
@@ -4959,3 +4987,173 @@ def test_compat_invalid_badge_type_is_400_like_invalid_type(
     beside_type = api.get("/api/me/badges?type=participation&badgeType=gold", headers=headers)
     assert_error(beside_type, 400, "VALIDATION_ERROR", field="badgeType")
     assert fake.writes() == []
+
+
+# ==========================================================================
+# D10: sticker placements on an experience card
+# ==========================================================================
+
+TWO_PLACEMENTS = [
+    {"type": "participation", "x": 0.12345678, "y": 0.9},
+    {"type": "complete", "x": -0.5, "y": 1.5},
+]
+TWO_STORED = [
+    {"type": "participation", "x": 0.1235, "y": 0.9},
+    {"type": "complete", "x": -0.5, "y": 1.5},
+]
+
+
+def _patch_card(api: TestClient, card_id: int, body: Any, user: int = USER_ME):
+    return api.patch(f"/api/experience-cards/{card_id}", json=body, headers=auth(user))
+
+
+def test_d10_new_card_reads_null_placements(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00")
+    assert card["sticker_placements"] is None
+    detail = api.get(f"/api/experience-cards/{card['id']}", headers=auth(USER_ME))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["stickerPlacements"] is None
+    listed = api.get("/api/me/experience-cards", headers=auth(USER_ME)).json()["items"]
+    assert [item["stickerPlacements"] for item in listed] == [None]
+
+
+def test_d10_patch_placements_stored_and_read_from_every_place(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00", memo="메모")
+    response = _patch_card(api, card["id"], {"stickerPlacements": TWO_PLACEMENTS})
+    assert response.status_code == 200, response.text
+    row = fake.one("experience_cards", id=card["id"])
+    assert row["sticker_placements"] == TWO_STORED
+    assert row["memo"] == "메모"
+    assert response.json() == card_json(fake, row)
+    assert response.json()["stickerPlacements"] == TWO_STORED
+    (entry,) = fake.entries("update", "experience_cards")
+    assert set(entry["values"]) == {"sticker_placements", "updated_at"}
+
+    detail = api.get(f"/api/experience-cards/{card['id']}", headers=auth(USER_ME)).json()
+    assert detail["stickerPlacements"] == TWO_STORED
+    listed = api.get("/api/me/experience-cards", headers=auth(USER_ME)).json()["items"]
+    assert [item["stickerPlacements"] for item in listed] == [TWO_STORED]
+    # The mission-completion response builds its card with the same function.
+    (built,) = build_experience_cards(fake, [row])
+    assert built.model_dump(by_alias=True)["stickerPlacements"] == TWO_STORED
+
+
+def test_d10_memo_only_patch_keeps_placements_and_null_clears(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00")
+    assert _patch_card(api, card["id"], {"stickerPlacements": TWO_PLACEMENTS}).status_code == 200
+    memo = _patch_card(api, card["id"], {"memo": "새 메모"})
+    assert memo.status_code == 200, memo.text
+    assert memo.json()["stickerPlacements"] == TWO_STORED
+    assert set(fake.entries("update", "experience_cards")[-1]["values"]) == {"memo", "updated_at"}
+
+    cleared = _patch_card(api, card["id"], {"stickerPlacements": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["stickerPlacements"] is None
+    assert cleared.json()["memo"] == "새 메모"
+    assert fake.one("experience_cards", id=card["id"])["sticker_placements"] is None
+
+
+def test_d10_empty_list_is_saved_not_null(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00")
+    response = _patch_card(api, card["id"], {"stickerPlacements": []})
+    assert response.status_code == 200, response.text
+    assert response.json()["stickerPlacements"] == []
+
+
+def test_d10_badge_type_key_is_accepted_and_type_wins(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00")
+    body = {
+        "stickerPlacements": [
+            {"badgeType": "complete", "x": 0.5, "y": 0.5},
+            {"type": "participation", "badgeType": "complete", "x": 1, "y": 0, "extra": "dropped"},
+        ]
+    }
+    response = _patch_card(api, card["id"], body)
+    assert response.status_code == 200, response.text
+    assert fake.one("experience_cards", id=card["id"])["sticker_placements"] == [
+        {"type": "complete", "x": 0.5, "y": 0.5},
+        {"type": "participation", "x": 1.0, "y": 0.0},
+    ]
+
+
+_P = {"type": "participation", "x": 0.5, "y": 0.5}
+_C = {"type": "complete", "x": 0.5, "y": 0.5}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-a-list",
+        {"type": "complete", "x": 0.5, "y": 0.5},
+        [{"type": "gold", "x": 0.5, "y": 0.5}],
+        [{"x": 0.5, "y": 0.5}],
+        [{"type": "complete", "y": 0.5}],
+        [{"type": "complete", "x": 0.5}],
+        [{"type": "complete", "x": -0.51, "y": 0.5}],
+        [{"type": "complete", "x": 0.5, "y": 1.51}],
+        [{"type": "complete", "x": "0.5", "y": 0.5}],
+        [{"type": "complete", "x": True, "y": 0.5}],
+        [{"type": "complete", "x": None, "y": 0.5}],
+        [_C, _C],
+        [_P, _C, _P],
+        [_P] * 11,
+        ["complete"],
+    ],
+    ids=[
+        "string",
+        "object",
+        "unknown-type",
+        "no-type",
+        "no-x",
+        "no-y",
+        "x-below",
+        "y-above",
+        "string-number",
+        "bool-number",
+        "null-number",
+        "duplicate-type",
+        "duplicate-among-three",
+        "eleven-items",
+        "item-not-object",
+    ],
+)
+def test_d10_invalid_placements_are_400_with_field(
+    api: TestClient, fake: FakeSupabase, world: World, value: Any
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00")
+    response = _patch_card(api, card["id"], {"stickerPlacements": value})
+    assert_error(response, 400, "VALIDATION_ERROR", field="stickerPlacements")
+    assert fake.entries("update", "experience_cards") == []
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity"])
+def test_d10_non_finite_numbers_are_400(
+    api: TestClient, fake: FakeSupabase, world: World, raw: str
+) -> None:
+    card = _card(fake, USER_ME, world.korec, "2026-11-29T10:00:00+09:00")
+    content = '{"stickerPlacements": [{"type": "complete", "x": ' + raw + ', "y": 0.5}]}'
+    response = api.patch(
+        f"/api/experience-cards/{card['id']}",
+        content=content,
+        headers={**auth(USER_ME), "Content-Type": "application/json"},
+    )
+    assert_error(response, 400, "VALIDATION_ERROR", field="stickerPlacements")
+
+
+def test_d10_another_users_card_is_refused(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    theirs = _card(fake, USER_OTHER, world.korec, "2026-11-29T10:00:00+09:00")
+    response = _patch_card(api, theirs["id"], {"stickerPlacements": TWO_PLACEMENTS})
+    assert_error(response, 403, "FORBIDDEN")
+    assert fake.one("experience_cards", id=theirs["id"])["sticker_placements"] is None
