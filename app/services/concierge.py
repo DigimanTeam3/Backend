@@ -82,6 +82,12 @@ REPLY_NOT_FOUND_JA: str = (
 REPLY_FALLBACK_SPEAKING_JA: str = (
     "条件に近いイベントを見つけました。詳細をチェックしてみてください。"
 )
+# A model-path search whose keywords matched nothing is answered from the same date, area
+# and category without them; the reply says so instead of claiming the words matched.
+REPLY_RELAXED_KEYWORDS_JA: str = "{words}に一致するイベントは見つかりませんでした。"
+REPLY_RELAXED_KEYWORDS_SHORT_JA: str = "キーワードに一致するイベントは見つかりませんでした。"
+REPLY_RELAXED_CONDITIONS_JA: str = "代わりに、{conditions}の条件に合うイベントをご紹介します。"
+REPLY_RELAXED_ANY_JA: str = "代わりに、開催中・開催予定のイベントをご紹介します。"
 REPLY_CLARIFY_DEFAULT_JA: str = (
     "どんなイベントをお探しですか？日にちやエリア、ジャンルを教えてください。"
 )
@@ -1008,6 +1014,43 @@ def find_events(
     return list(found.values())[:limit]
 
 
+def _remaining_conditions(filters: ConciergeFilters, today: date) -> list[str]:
+    """Japanese labels of the conditions `find_events` applies besides keywords."""
+    labels: list[str] = []
+    date_from, date_to = _valid_date(filters.date_from), _valid_date(filters.date_to)
+    if date_from is not None and date_from < today:
+        date_from = today  # find_events searches from today at the earliest
+    if date_from and date_to:
+        labels.append(
+            _month_day(date_from)
+            if date_from == date_to
+            else f"{_month_day(date_from)}〜{_month_day(date_to)}"
+        )
+    elif date_from:
+        labels.append(f"{_month_day(date_from)}以降")
+    elif date_to:
+        labels.append(f"{_month_day(date_to)}まで")
+    if filters.area in AREA_LABELS_JA:
+        labels.append(AREA_LABELS_JA[filters.area])
+    if filters.category in CATEGORY_LABELS_JA:
+        labels.append(CATEGORY_LABELS_JA[filters.category])
+    return labels
+
+
+def relaxed_reply(dropped: list[str], applied: ConciergeFilters, today: date) -> str:
+    """The reply for events found without `dropped`: names the conditions they do meet."""
+    conditions = _remaining_conditions(applied, today)
+    tail = (
+        REPLY_RELAXED_CONDITIONS_JA.format(conditions="・".join(conditions))
+        if conditions
+        else REPLY_RELAXED_ANY_JA
+    )
+    head = REPLY_RELAXED_KEYWORDS_JA.format(words="".join(f"「{word}」" for word in dropped))
+    if len(head) + len(tail) > MAX_REPLY_LENGTH:
+        head = REPLY_RELAXED_KEYWORDS_SHORT_JA
+    return head + tail
+
+
 def _date_label(value: str) -> str:
     day = to_kst(parse_datetime(value))
     return f"{day.month}月{day.day}日"
@@ -1095,6 +1138,17 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
         filters = fallback_filters(text, today)
 
     events = await run_in_threadpool(find_events, db, filters, today, relax_keywords=not used_llm)
+    # Model path: keywords the model chose must not turn a searchable request into
+    # "not found". Retry once with the same date, area and category, and report the
+    # filters that produced the answer. (The fallback path relaxes inside find_events.)
+    dropped: list[str] = []
+    if not events and used_llm and filters.keywords:
+        without_keywords = filters.model_copy(update={"keywords": []})
+        events = await run_in_threadpool(
+            find_events, db, without_keywords, today, relax_keywords=False
+        )
+        if events:
+            dropped, filters = list(filters.keywords), without_keywords
     if not events:
         return ConciergeMessageResponse(
             state="not_found",
@@ -1105,7 +1159,9 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
         )
 
     draft: RecommendationDraft | None = None
-    if used_llm:
+    # A relaxed answer gets fixed wording and row-only reasons: the model's text could
+    # still present the events as matching the dropped words.
+    if used_llm and not dropped:
         try:
             raw = await _within_budget(
                 lambda: request_recommendation(text, filters, events), deadline
@@ -1116,6 +1172,8 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
             draft = None
 
     items, reply = _grounded_events(events, draft)
+    if dropped:
+        reply = relaxed_reply(dropped, filters, today)
     return ConciergeMessageResponse(
         state="speaking", reply=reply, filters=filters, events=items, suggest_ticket=False
     )

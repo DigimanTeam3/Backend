@@ -1591,9 +1591,10 @@ _FUTURE_B = (_T + timedelta(days=10)).isoformat()
             id="sanitised-deduplicated-keywords",
         ),
         pytest.param(
-            {"keywords": ["k1", "k2", "k3", "k4", "k5", "k6", "k7"]},
+            # One keyword matches, so the keywords are the applied filters (not relaxed).
+            {"keywords": ["KOREC", "k2", "k3", "k4", "k5", "k6", "k7"]},
             None,
-            {"keywords": ["k1", "k2", "k3", "k4", "k5"]},
+            {"keywords": ["KOREC", "k2", "k3", "k4", "k5"]},
             id="at-most-five-keywords",
         ),
     ],
@@ -1711,7 +1712,7 @@ def test_messages_never_asks_a_third_time(
 # -- not found and dates ---------------------------------------------------
 
 
-def test_messages_not_found_on_the_llm_path_is_strict(
+def test_messages_keyword_miss_on_the_llm_path_retries_without_keywords(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
 ) -> None:
     _patch_seam(
@@ -1719,14 +1720,101 @@ def test_messages_not_found_on_the_llm_path_is_strict(
         "request_extraction",
         returns=_extracted(area="gangnam-songpa", keywords=["ドラゴン"]),
     )
-    recommendation = _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+    recommendation = _patch_seam(
+        monkeypatch, "request_recommendation", returns=_draft("ドラゴンのイベントです。", {})
+    )
 
     body = _ask(client, "江南のドラゴン").json()
+
+    _assert_speaking(body, GANGNAM_PERFORMANCE)
+    # The filters are the ones that produced the answer: the keyword is gone.
+    assert body["filters"]["keywords"] == [] and body["filters"]["area"] == "gangnam-songpa"
+    assert body["conditions"]["keywords"] == []
+    assert body["reply"] == (
+        "「ドラゴン」に一致するイベントは見つかりませんでした。"
+        "代わりに、江南・松坡の条件に合うイベントをご紹介します。"
+    )
+    assert "ドラゴン" not in "".join(item["reasonJa"] for item in body["events"])
+    assert recommendation == []  # model wording could claim the dropped word matched
+
+
+def test_messages_weekend_free_exhibition_question_is_answered(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    """The live 15:55 case: keywords ["無料", "전시회"] matched nothing."""
+    date_from = (_today() + timedelta(days=1)).isoformat()
+    date_to = (_today() + timedelta(days=3)).isoformat()
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(
+            dateFrom=date_from, dateTo=date_to, category="exhibition", keywords=["無料", "전시회"]
+        ),
+    )
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+
+    body = _ask(client, "今週末に行ける無料の展示はありますか？").json()
+
+    _assert_speaking(body, [4, 8])
+    assert body["filters"] == {
+        "dateFrom": date_from,
+        "dateTo": date_to,
+        "area": None,
+        "category": "exhibition",
+        "companion": None,
+        "keywords": [],
+    }
+    start, end = _today() + timedelta(days=1), _today() + timedelta(days=3)
+    assert body["reply"] == (
+        "「無料」「전시회」に一致するイベントは見つかりませんでした。"
+        f"代わりに、{start.month}/{start.day}〜{end.month}/{end.day}・展示の条件に合う"
+        "イベントをご紹介します。"
+    )
+
+
+def test_messages_keyword_hit_on_the_llm_path_keeps_keywords_and_model_wording(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    _patch_seam(monkeypatch, "request_extraction", returns=_extracted(keywords=["ランタン"]))
+    recommendation = _patch_seam(
+        monkeypatch, "request_recommendation", returns=_draft("ランタン祭りです。", {1: "光"})
+    )
+    body = _ask(client, "ランタン").json()
+    _assert_speaking(body, [1])
+    assert body["filters"]["keywords"] == ["ランタン"]
+    assert body["reply"] == "ランタン祭りです。" and body["events"][0]["reasonJa"] == "光"
+    assert len(recommendation) == 1
+
+
+def test_messages_not_found_on_the_llm_path_when_the_relaxed_search_is_empty(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    # Gangnam has no active exhibition (event 6 has ended), with or without the keyword.
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(area="gangnam-songpa", category="exhibition", keywords=["ドラゴン"]),
+    )
+    recommendation = _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+
+    body = _ask(client, "江南のドラゴン展").json()
 
     _assert_not_found(body)
     assert body["filters"]["keywords"] == ["ドラゴン"]
     assert body["filters"]["area"] == "gangnam-songpa"
     assert recommendation == []
+
+
+def test_relaxed_reply_shortens_long_keywords_and_names_open_conditions() -> None:
+    svc = _svc()
+    today = _today()
+    filters = _schemas().ConciergeFilters(date_from=(today - timedelta(days=5)).isoformat())
+    reply = svc.relaxed_reply(["あ" * 50] * 5, filters, today)
+    assert reply.startswith(svc.REPLY_RELAXED_KEYWORDS_SHORT_JA)
+    assert f"{today.month}/{today.day}以降" in reply and len(reply) <= svc.MAX_REPLY_LENGTH
+    assert svc.relaxed_reply(["x"], _schemas().ConciergeFilters(), today).endswith(
+        svc.REPLY_RELAXED_ANY_JA
+    )
 
 
 def test_messages_keyword_never_returns_an_ended_event(
@@ -3496,7 +3584,7 @@ def test_compat_llm_not_found(
     _patch_seam(
         monkeypatch,
         "request_extraction",
-        returns=_extracted(area="gangnam-songpa", keywords=["ドラゴン"]),
+        returns=_extracted(area="gangnam-songpa", category="exhibition", keywords=["ドラゴン"]),
     )
     _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
 
@@ -3510,7 +3598,7 @@ def test_compat_llm_not_found(
         "dateFrom": None,
         "dateTo": None,
         "area": "gangnam-songpa",
-        "category": None,
+        "category": "exhibition",
         "companion": None,
         "keywords": ["ドラゴン"],
     }
