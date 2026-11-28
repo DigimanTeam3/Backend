@@ -40,7 +40,9 @@ from app.schemas.concierge import (
     SavedConditionListResponse,
     TranscribeResponse,
 )
+from app.schemas.event_helper import EventHelperRequest, EventHelperResponse
 from app.services import concierge as service
+from app.services.event_helper import answer_event_question
 
 router = APIRouter(tags=["concierge"])
 
@@ -219,6 +221,33 @@ async def concierge_message(request: Request, db: SupabaseDep) -> ConciergeMessa
         errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
         raise RequestValidationError(errors) from None
     return await service.answer_message(db, payload)
+
+
+@router.post(
+    "/concierge/helper",
+    response_model=EventHelperResponse,
+    dependencies=[Depends(_limit_messages)],
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": EventHelperRequest.model_json_schema()}},
+        },
+    },
+)
+async def event_helper(request: Request, db: SupabaseDep) -> EventHelperResponse:
+    """Answer a bounded question about one event using its published facts."""
+    cap = 4096
+    too_large = AppError(413, "PAYLOAD_TOO_LARGE", "Request body is too large")
+    declared = _declared_length(request)
+    if declared is not None and declared > cap:
+        raise too_large
+    body = b"".join([chunk async for chunk in _capped_stream(request, cap, too_large)])
+    try:
+        payload = EventHelperRequest.model_validate_json(body)
+    except ValidationError as exc:
+        errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
+        raise RequestValidationError(errors) from None
+    return await answer_event_question(db, payload.event_id, payload.question)
 
 
 @router.get("/saved-conditions", response_model=SavedConditionListResponse)

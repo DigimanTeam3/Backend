@@ -13,6 +13,9 @@ Steps, each reporting its counts:
 6. hand-checked rows from `pipelines/data/curated_events.json` (`source='curated'`)
 7. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
    of every ingested source that have none
+8. LINE alerts for the events created by this run that match a saved condition
+   (`pipelines.notify_new_events`; the push is skipped without
+   `LINE_MESSAGING_CHANNEL_ACCESS_TOKEN`)
 
 Every step has a `--skip-*` flag, and `--dry-run` writes nothing in any of them.
 
@@ -33,6 +36,7 @@ from app.core.time import KST, now_kst
 from app.db.supabase import get_supabase
 from pipelines import (
     curated_seed,
+    notify_new_events,
     popup_ingest,
     seoul_ingest,
     seoul_reservation_ingest,
@@ -186,6 +190,7 @@ def _secrets(settings: Settings) -> tuple[str, ...]:
         settings.seoul_open_api_key,
         settings.tour_api_key,
         settings.openai_api_key,
+        settings.line_messaging_channel_access_token,
     )
 
 
@@ -292,6 +297,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=TRANSLATE_DEFAULT_LIMIT,
         metavar="N",
         help=f"translate at most N events per run (default: {TRANSLATE_DEFAULT_LIMIT}; 0 = none)",
+    )
+    parser.add_argument(
+        "--skip-notify", action="store_true", help="do not send new-event LINE alerts"
     )
     parser.add_argument(
         "--dry-run",
@@ -412,6 +420,7 @@ def _run(args: argparse.Namespace) -> int:
             return EXIT_NOT_CONFIGURED
 
     exit_code = EXIT_OK
+    started = now_kst()  # events created from here on are this run's new events
 
     # 1. Demo event and missions (INV-10): always.
     if args.dry_run:
@@ -488,6 +497,18 @@ def _run(args: argparse.Namespace) -> int:
             f"ja translation: selected={counts['selected']} "
             f"translated={counts['translated']} failed={counts['failed']}"
         )
+
+    # 8. New-event LINE alerts. This step never fails the run.
+    if args.skip_notify:
+        print("line alerts: skipped (--skip-notify)")
+    elif args.dry_run:
+        print("line alerts (dry run): nothing was written, so no event is new")
+    else:
+        try:
+            counts = notify_new_events.notify_since(client, settings, started)
+            print(f"line alerts: {counts.summary()}")
+        except Exception as exc:
+            _error(f"line alerts failed: {_describe(exc, settings)}")
 
     return exit_code
 

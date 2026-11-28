@@ -20,6 +20,8 @@ OPTIONAL_ROUTE_MODULES: tuple[str, ...] = (
     "auth",
     "events",
     "companions",
+    "companion_comments",
+    "companion_chat",
     "participations",
     "missions",
     "uploads",

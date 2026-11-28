@@ -478,6 +478,7 @@ RUN_SEED_OFFLINE_FLAGS = [
     "--skip-tour",
     "--skip-curated",
     "--skip-translate",
+    "--skip-notify",
 ]
 
 
@@ -557,6 +558,8 @@ def test_optional_route_slots_cover_all_domains() -> None:
         "auth",
         "events",
         "companions",
+        "companion_comments",
+        "companion_chat",
         "participations",
         "missions",
         "uploads",
