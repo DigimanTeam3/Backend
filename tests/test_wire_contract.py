@@ -114,6 +114,7 @@ BACKEND_EXTRAS = frozenset({
     ("GET", "/api/health"),
     ("GET", "/api/health/db"),
     ("POST", "/api/concierge/helper"),  # Selected-event assistant extension
+    ("POST", "/api/concierge/speech"),  # D12: the concierge reply read aloud (mp3)
 })
 
 # D8 (11/26 meeting): companion comments and chat. No frontend screen or SPEC row yet.

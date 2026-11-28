@@ -161,6 +161,21 @@ class TranscribeResponse(CamelModel):
     text: str
 
 
+MAX_SPEECH_TEXT_LENGTH = 600
+
+
+class ConciergeSpeechRequest(CamelModel):
+    """`POST /api/concierge/speech` body. `text` is read aloud stripped."""
+
+    text: str = Field(min_length=1, max_length=MAX_SPEECH_TEXT_LENGTH)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def _strip(cls, value: object) -> object:
+        """Stripped before the length check, so 600 characters plus spaces is accepted."""
+        return value.strip() if isinstance(value, str) else value
+
+
 # --------------------------------------------------------------------------
 # S17 saved conditions, S18 notifications
 # --------------------------------------------------------------------------

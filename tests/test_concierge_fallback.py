@@ -31,6 +31,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -80,6 +81,7 @@ SEAM_PARAMS: dict[str, tuple[str, ...]] = {
     "request_transcription": ("audio", "filename", "content_type"),
     "request_extraction": ("text", "history", "today"),
     "request_recommendation": ("text", "filters", "events"),
+    "request_speech": ("text",),
 }
 
 
@@ -4778,3 +4780,266 @@ def test_assistant_turns_are_ignored(
     history = _turns(("user", "フェスに行きたい"), ("assistant", "今週末ですか、来週ですか？"))
     filters = _ask_on(client, monkeypatch, _SUN, "新村", history, **_WRONG)
     assert _dates(filters) == ("2026-12-03", "2026-12-04")
+
+
+# --------------------------------------------------------------------------
+# D12: POST /api/concierge/speech (text to mp3, OpenAI faked)
+# --------------------------------------------------------------------------
+
+_MP3 = b"ID3\x04\x00fake-mp3-bytes"
+_SPEECH_INSTRUCTIONS = (
+    "日本語のネイティブ話者として話してください。"
+    "イベント案内カウンターの係員のように、明るく、丁寧で、落ち着いた自然な口調で。"
+)
+
+
+@pytest.fixture(autouse=True)
+def _speech_cache() -> Iterator[None]:
+    _svc().reset_speech_cache()
+    yield
+    _svc().reset_speech_cache()
+
+
+def _speak(client: TestClient, body: Any, **kwargs: Any) -> Any:
+    return client.post("/api/concierge/speech", json=body, **kwargs)
+
+
+class _FakeSpeechClient:
+    """Stands in for `AsyncOpenAI`: records `audio.speech.create` and returns mp3 bytes."""
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        self.calls = calls
+        self.audio = SimpleNamespace(speech=SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return SimpleNamespace(content=_MP3)
+
+    async def __aenter__(self) -> "_FakeSpeechClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+
+def test_speech_returns_mp3_and_sends_the_documented_parameters(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_OPENAI_KEY)
+    get_settings.cache_clear()
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(_svc(), "_openai_client", lambda: _FakeSpeechClient(calls))
+    response = _speak(client, {"text": "  今週末は新村でお祭りがあります。  "})
+    assert response.status_code == 200, response.text
+    assert response.content == _MP3
+    assert response.headers["content-type"] == "audio/mpeg"
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == [
+        {
+            "model": "gpt-4o-mini-tts-2025-12-15",
+            "voice": "coral",
+            "input": "今週末は新村でお祭りがあります。",
+            "instructions": _SPEECH_INSTRUCTIONS,
+            "response_format": "mp3",
+        }
+    ]
+    assert _svc().SPEECH_INSTRUCTIONS_JA == _SPEECH_INSTRUCTIONS
+
+
+def test_speech_model_and_voice_come_from_settings(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_OPENAI_KEY)
+    monkeypatch.setenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
+    monkeypatch.setenv("OPENAI_TTS_VOICE", "cedar")
+    get_settings.cache_clear()
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(_svc(), "_openai_client", lambda: _FakeSpeechClient(calls))
+    assert _speak(client, {"text": "こんにちは"}).status_code == 200
+    assert (calls[0]["model"], calls[0]["voice"]) == ("gpt-4o-mini-tts", "cedar")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"text": ""}, {"text": "   "}, {"text": "\n\t "}, {"text": "あ" * 601}, {"text": 5}],
+    ids=["missing", "empty", "blank", "whitespace", "601-chars", "not-a-string"],
+)
+def test_speech_bad_text_is_400_and_never_reaches_the_model(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None, body: Any
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    _assert_error(_speak(client, body), 400, "VALIDATION_ERROR", field="text")
+    assert calls == []
+
+
+def test_speech_exactly_600_chars_is_accepted(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    response = _speak(client, {"text": "  " + "あ" * 600 + "  "})
+    assert response.status_code == 200, response.text
+    assert calls == [{"text": "あ" * 600}]
+
+
+def test_speech_oversized_body_is_413(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    body = json.dumps({"text": "a", "pad": "x" * (64 * 1024)})
+    response = client.post(
+        "/api/concierge/speech", content=body, headers={"Content-Type": "application/json"}
+    )
+    _assert_error(response, 413, "PAYLOAD_TOO_LARGE")
+    assert calls == []
+
+
+def test_speech_rate_limit_is_60_per_client_and_its_own_bucket(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
+) -> None:
+    _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    for _ in range(60):
+        assert _speak(client, {"text": "同じ文"}).status_code == 200  # cache hits count too
+    _assert_rate_limited(_speak(client, {"text": "同じ文"}))
+    # The other concierge buckets keep their present limit of 10.
+    assert _svc().RATE_LIMIT_MAX_REQUESTS == 10
+    for _ in range(10):
+        _svc().check_rate_limit("messages", "testclient")
+    with pytest.raises(_svc().AppError) as refused:
+        _svc().check_rate_limit("messages", "testclient")
+    assert refused.value.status_code == 429
+    for _ in range(10):
+        _svc().check_rate_limit("transcribe", "testclient")
+    with pytest.raises(_svc().AppError):
+        _svc().check_rate_limit("transcribe", "testclient")
+    # A second client has its own speech bucket.
+    for _ in range(60):
+        _svc().check_rate_limit("speech", "second-client", _svc().SPEECH_RATE_LIMIT)
+    with pytest.raises(_svc().AppError):
+        _svc().check_rate_limit("speech", "second-client", _svc().SPEECH_RATE_LIMIT)
+    clock[0] += 61  # the window slides: the first client is let in again
+    assert _speak(client, {"text": "同じ文"}).status_code == 200
+
+
+def test_speech_rate_limit_separates_clients_over_http(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, openai_key: None, clock: list[float]
+) -> None:
+    _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    with (
+        _Client(app, client=("10.0.0.1", 1)) as first,
+        _Client(app, client=("10.0.0.2", 1)) as second,
+    ):
+        for _ in range(60):
+            assert _speak(first, {"text": "あ"}).status_code == 200
+        _assert_rate_limited(_speak(first, {"text": "あ"}))
+        assert _speak(second, {"text": "あ"}).status_code == 200
+
+
+def test_speech_cache_same_text_calls_the_model_once(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    assert _speak(client, {"text": "こんにちは"}).content == _MP3
+    assert _speak(client, {"text": " こんにちは "}).content == _MP3
+    assert len(calls) == 1
+    assert _speak(client, {"text": "こんばんは"}).status_code == 200
+    assert [call["text"] for call in calls] == ["こんにちは", "こんばんは"]
+
+
+def test_speech_cache_keeps_64_and_drops_the_oldest(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    for index in range(65):
+        _svc()._speech_cache_put(("m", "v", f"text {index}"), _MP3)
+    assert _svc().SPEECH_CACHE_MAX_CLIPS == 64
+    assert _svc()._speech_cache_get(("m", "v", "text 0")) is None
+    assert _svc()._speech_cache_get(("m", "v", "text 1")) == _MP3
+    _svc().reset_speech_cache()
+    # Through the route: 65 distinct texts, then the first one again calls the model again.
+    for index in range(65):
+        _svc().reset_rate_limits()
+        assert _speak(client, {"text": f"文 {index}"}).status_code == 200
+    assert _speak(client, {"text": "文 64"}).status_code == 200
+    assert len(calls) == 65  # 文 64 is still cached
+    assert _speak(client, {"text": "文 0"}).status_code == 200
+    assert len(calls) == 66  # 文 0 was dropped
+
+
+def test_speech_cache_key_includes_model_and_voice(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    assert _speak(client, {"text": "こんにちは"}).status_code == 200
+    monkeypatch.setenv("OPENAI_TTS_VOICE", "cedar")
+    get_settings.cache_clear()
+    assert _speak(client, {"text": "こんにちは"}).status_code == 200
+    assert len(calls) == 2
+
+
+def test_speech_not_configured_is_503_like_transcribe(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    _assert_error(_speak(client, {"text": "こんにちは"}), 503, "OPENAI_NOT_CONFIGURED")
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("raises", "returns", "status", "code"),
+    [
+        (RuntimeError("boom"), None, 502, "TRANSCRIBE_FAILED"),
+        (None, b"", 502, "TRANSCRIBE_FAILED"),
+        (None, "not bytes", 502, "TRANSCRIBE_FAILED"),
+        (TimeoutError(), None, 504, "TRANSCRIBE_TIMEOUT"),
+    ],
+    ids=["model-error", "empty-audio", "not-bytes", "timeout"],
+)
+def test_speech_model_failure_uses_the_transcribe_codes_and_caches_nothing(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    raises: BaseException | None,
+    returns: Any,
+    status: int,
+    code: str,
+) -> None:
+    calls = _patch_seam(monkeypatch, "request_speech", raises=raises, returns=returns)
+    _assert_error(_speak(client, {"text": "こんにちは"}), status, code)
+    _assert_error(_speak(client, {"text": "こんにちは"}), status, code)
+    assert len(calls) == 2  # nothing was cached
+
+
+def test_speech_slow_model_is_504(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    monkeypatch.setattr(_svc(), "OPENAI_TIMEOUT_SECONDS", 0.05)
+    _patch_seam(monkeypatch, "request_speech", returns=_MP3, delay=1.0)
+    _assert_error(_speak(client, {"text": "こんにちは"}), 504, "TRANSCRIBE_TIMEOUT")
+
+
+def test_speech_logs_neither_text_nor_audio(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_text = "秘密の文章ABC123"
+    caplog.set_level(logging.DEBUG)
+    _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    assert _speak(client, {"text": secret_text}).status_code == 200
+    _patch_seam(monkeypatch, "request_speech", raises=RuntimeError(secret_text))
+    assert _speak(client, {"text": secret_text + "2"}).status_code == 502
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert secret_text not in logged
+    assert "fake-mp3" not in logged
+
+
+def test_speech_openapi_adds_one_path(client: TestClient) -> None:
+    doc = client.get("/api/openapi.json").json()
+    op = doc["paths"]["/api/concierge/speech"]["post"]
+    assert set(doc["paths"]["/api/concierge/speech"]) == {"post"}
+    assert "audio/mpeg" in op["responses"]["200"]["content"]
+    schema = op["requestBody"]["content"]["application/json"]["schema"]
+    assert schema["required"] == ["text"]
+    assert schema["properties"]["text"]["maxLength"] == 600
+    assert "security" not in op

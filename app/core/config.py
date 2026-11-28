@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_transcribe_model: str = "gpt-4o-mini-transcribe"
+    # D12 concierge speech (text to mp3)
+    openai_tts_model: str = "gpt-4o-mini-tts-2025-12-15"
+    openai_tts_voice: str = "coral"
     # D11 mission assignment: local decision model (LM Studio), called by the pipeline only
     decision_api_base_url: str = "http://127.0.0.1:1234/v1"
     decision_model: str = "d1-2b"

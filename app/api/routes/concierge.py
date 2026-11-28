@@ -33,6 +33,7 @@ from app.db.supabase import SupabaseDep
 from app.schemas.concierge import (
     ConciergeMessageRequest,
     ConciergeMessageResponse,
+    ConciergeSpeechRequest,
     Notification,
     NotificationListResponse,
     SavedCondition,
@@ -50,6 +51,8 @@ router = APIRouter(tags=["concierge"])
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 # text (500 chars) + 20 history turns of 2000 chars, UTF-8, with JSON overhead.
 MAX_MESSAGE_BODY_BYTES = 256 * 1024
+# 600 characters, each up to a 6-byte JSON escape, with room to spare.
+MAX_SPEECH_BODY_BYTES = 8 * 1024
 
 ConditionId = Annotated[str, Path(alias="conditionId")]
 NotificationId = Annotated[str, Path(alias="notificationId")]
@@ -65,6 +68,10 @@ def _limit_transcribe(request: Request) -> None:
 
 def _limit_messages(request: Request) -> None:
     service.check_rate_limit("messages", _client_key(request))
+
+
+def _limit_speech(request: Request) -> None:
+    service.check_rate_limit("speech", _client_key(request), service.SPEECH_RATE_LIMIT)
 
 
 def _declared_length(request: Request) -> int | None:
@@ -248,6 +255,41 @@ async def event_helper(request: Request, db: SupabaseDep) -> EventHelperResponse
         errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
         raise RequestValidationError(errors) from None
     return await answer_event_question(db, payload.event_id, payload.question)
+
+
+@router.post(
+    "/concierge/speech",
+    response_class=Response,
+    dependencies=[Depends(_limit_speech)],
+    responses={
+        200: {
+            "description": "The text read aloud (mp3)",
+            "content": {"audio/mpeg": {"schema": {"type": "string", "format": "binary"}}},
+        }
+    },
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": ConciergeSpeechRequest.model_json_schema()}},
+        },
+    },
+)
+async def concierge_speech(request: Request) -> Response:
+    """A text read aloud in a natural Japanese voice, as mp3; never stored or logged."""
+    too_large = AppError(413, "PAYLOAD_TOO_LARGE", "Request body is too large")
+    declared = _declared_length(request)
+    if declared is not None and declared > MAX_SPEECH_BODY_BYTES:
+        raise too_large
+    body = b"".join(
+        [chunk async for chunk in _capped_stream(request, MAX_SPEECH_BODY_BYTES, too_large)]
+    )
+    try:
+        payload = ConciergeSpeechRequest.model_validate_json(body)
+    except ValidationError as exc:
+        errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
+        raise RequestValidationError(errors) from None
+    audio = await service.speak(payload.text)
+    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/saved-conditions", response_model=SavedConditionListResponse)
