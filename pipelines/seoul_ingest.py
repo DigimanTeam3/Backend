@@ -324,8 +324,8 @@ def dedupe_events(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------
 
 
-def _page_url(api_key: str, start: int, end: int) -> str:
-    return f"{BASE_URL}/{quote(api_key.strip(), safe='')}/json/{SERVICE}/{start}/{end}/"
+def _page_url(api_key: str, start: int, end: int, service: str = SERVICE) -> str:
+    return f"{BASE_URL}/{quote(api_key.strip(), safe='')}/json/{service}/{start}/{end}/"
 
 
 def _get_with_retry(
@@ -379,8 +379,13 @@ def fetch_page(
     client: httpx.Client | None = None,
     attempts: int = 3,
     backoff_seconds: float = 2.0,
+    service: str = SERVICE,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Fetch rows `start`..`end` (1-based, inclusive). Returns `(total_count, rows)`."""
+    """Fetch rows `start`..`end` (1-based, inclusive). Returns `(total_count, rows)`.
+
+    `service` names another Seoul Open API dataset with the same envelope
+    (for example `ListPublicReservationCulture`, OA-2269).
+    """
     if client is None:
         with httpx.Client(timeout=HTTP_TIMEOUT_SECONDS) as owned:
             return fetch_page(
@@ -390,10 +395,14 @@ def fetch_page(
                 client=owned,
                 attempts=attempts,
                 backoff_seconds=backoff_seconds,
+                service=service,
             )
 
     response = _get_with_retry(
-        client, _page_url(api_key, start, end), attempts=attempts, backoff_seconds=backoff_seconds
+        client,
+        _page_url(api_key, start, end, service),
+        attempts=attempts,
+        backoff_seconds=backoff_seconds,
     )
     # A bad key is answered in XML (<RESULT><CODE>INFO-100</CODE>...) even when JSON was asked for.
     if "json" not in response.headers.get("content-type", ""):
@@ -401,7 +410,7 @@ def fetch_page(
         raise _api_error(match.group(1).strip() if match else "UNKNOWN", None, api_key)
 
     data = response.json()
-    body = data.get(SERVICE) if isinstance(data, dict) else None
+    body = data.get(service) if isinstance(data, dict) else None
     if not isinstance(body, dict):
         result = data.get("RESULT", {}) if isinstance(data, dict) else {}
         code = str(result.get("CODE", "UNKNOWN"))
@@ -420,6 +429,7 @@ def fetch_all(
     page_size: int = PAGE_SIZE,
     attempts: int = 3,
     backoff_seconds: float = 2.0,
+    service: str = SERVICE,
 ) -> list[dict[str, Any]]:
     """Fetch every row of the feed, page by page, or the first `max_rows` rows."""
     if not api_key.strip():
@@ -435,6 +445,7 @@ def fetch_all(
                 page_size=page_size,
                 attempts=attempts,
                 backoff_seconds=backoff_seconds,
+                service=service,
             )
 
     rows: list[dict[str, Any]] = []
@@ -445,7 +456,13 @@ def fetch_all(
         if max_rows is not None:
             end = min(end, max_rows)
         page_total, page = fetch_page(
-            api_key, start, end, client=client, attempts=attempts, backoff_seconds=backoff_seconds
+            api_key,
+            start,
+            end,
+            client=client,
+            attempts=attempts,
+            backoff_seconds=backoff_seconds,
+            service=service,
         )
         total = page_total if max_rows is None else min(page_total, max_rows)
         rows.extend(page)
@@ -587,8 +604,9 @@ def translate_missing_ja(
     openai_client: Any = None,
     timeout_seconds: float = TRANSLATE_TIMEOUT_SECONDS,
     now: datetime | None = None,
+    sources: Sequence[str] = (SOURCE,),
 ) -> dict[str, int]:
-    """Fill `title_ja` / `venue_name_ja` for at most `limit` Seoul events that have none.
+    """Fill `title_ja` / `venue_name_ja` for at most `limit` events of `sources` that have none.
 
     Events that have not ended are taken first, by start date. Several rows go
     in one request. This step never raises: on any error it logs a warning with
@@ -612,7 +630,7 @@ def translate_missing_ja(
             found = (
                 client.table("events")
                 .select("id,title,venue_name")
-                .eq("source", SOURCE)
+                .in_("source", list(sources))
                 .is_("title_ja", "null")
                 .gte("end_date", _iso(now or now_kst()))
                 .order("start_date")
