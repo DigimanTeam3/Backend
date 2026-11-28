@@ -53,10 +53,7 @@ POPUP_CATEGORY_TO_CATEGORY: dict[str, EventCategory] = {
 DEFAULT_POPUP_CATEGORY: EventCategory = "exhibition"
 
 # Pop-ups are free to enter (owner's decision, 2026-11-28 16:08 KST), so rows are stored
-# with `is_free=true` and no fee text. These texts are used by `tour_ingest`, whose list
-# gives no price.
-FEE_UNKNOWN = "요금은 공식 안내를 확인하세요"
-FEE_UNKNOWN_JA = "料金は公式案内をご確認ください"
+# with `is_free=true` and no fee text.
 
 _GU_IN_ADDRESS = re.compile(r"(\S+구)(?=\s|$)")
 

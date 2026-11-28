@@ -490,7 +490,7 @@ def test_tour_item_maps_japanese_text_and_district() -> None:
     assert (event["region"], event["area"]) == ("중구", "jongno-jung")
     assert event["start_date"] == "2026-11-20T00:00:00+09:00"
     assert event["end_date"] == "2026-12-14T23:59:59+09:00"
-    assert event["is_free"] is False and event["fee_ja"] == popup_ingest.FEE_UNKNOWN_JA
+    assert event["is_free"] is True and event["fee"] is None and event["fee_ja"] is None
 
     # No district code: the Japanese address names the district.
     by_address = tour_ingest.parse_item(_tour_item(lDongSignguCd="", addr1="ソウル 麻浦区"))
@@ -632,7 +632,9 @@ def test_tour_upsert_twice_inserts_nothing_the_second_time(db: _FakeSupabase) ->
     first = seoul_ingest.upsert_events(db, tour_ingest.transform_items(items, now=NOW)[0])
     second = seoul_ingest.upsert_events(db, tour_ingest.transform_items(items, now=NOW)[0])
     assert first["inserted"] == 2 and second == {"inserted": 0, "updated": 2, "duplicates": 0}
-    assert all(row["title_ja"] for row in _events(db, "kto_tour"))
+    stored = _events(db, "kto_tour")
+    assert all(row["title_ja"] for row in stored)
+    assert all(row["is_free"] and row["fee"] is None and row["fee_ja"] is None for row in stored)
 
 
 # --------------------------------------------------------------------------
