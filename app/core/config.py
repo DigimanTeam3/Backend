@@ -1,0 +1,79 @@
+"""Application settings loaded from the environment (and an optional `.env` file).
+
+Every field has a default, so the app imports and serves `/api/health` with no
+`.env` and no credentials. Features that need a credential check for it at call
+time and answer with a `*_NOT_CONFIGURED` error instead of failing at import.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Repository root, so the `.env` file is found whatever the working directory is.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _split_csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    env: str = "local"
+    api_prefix: str = "/api"
+    cors_origins: str = "http://localhost:5173,https://localhost:5173"
+    cors_origin_regex: str = r"https://.*\.vercel\.app"
+
+    # Supabase (server-side only: the service-role key never leaves the backend)
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    supabase_service_role_key: str = ""
+    supabase_storage_bucket: str = "digiman-media"
+
+    # Service JWT & LINE OAuth
+    jwt_secret_key: str = ""
+    access_token_expire_minutes: int = 1440
+    demo_login_enabled: bool = True
+    line_channel_id: str = ""
+    line_channel_secret: str = ""
+    line_redirect_uris: str = "http://localhost:5173/login"
+
+    # External APIs
+    seoul_open_api_key: str = ""
+    tour_api_key: str = ""  # data.go.kr key for KTO TourAPI (JpnService2); empty = step skipped
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    openai_transcribe_model: str = "gpt-4o-mini-transcribe"
+
+    # Check-in tuning
+    default_verification_radius_m: int = 300
+    max_location_accuracy_m: int = 200
+
+    @field_validator("api_prefix")
+    @classmethod
+    def _normalize_api_prefix(cls, value: str) -> str:
+        """`api/`, `/api/` and `/api` all become `/api`; an empty value stays empty."""
+        stripped = value.strip().strip("/")
+        return f"/{stripped}" if stripped else ""
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return _split_csv(self.cors_origins)
+
+    @property
+    def line_redirect_uri_list(self) -> list[str]:
+        return _split_csv(self.line_redirect_uris)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Cached settings. Tests that change the environment call `get_settings.cache_clear()`."""
+    return Settings()
