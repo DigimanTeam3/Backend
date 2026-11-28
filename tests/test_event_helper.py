@@ -40,7 +40,7 @@ def test_known_facts_are_rendered_without_provider(helper):
     assert result.status_code == 200
     assert result.json() == {
         "eventId": 25,
-        "answer": "開催期間：2026-11-29T01:00:00+09:00\n会場：新村\n参加費：無料",
+        "answer": "開催期間：2026年11月29日\n会場：新村\n参加費：無料",
         "citations": [
             {"field": "date", "value": "2026-11-29T01:00:00+09:00"},
             {"field": "venue", "value": "新村"},
@@ -83,7 +83,7 @@ def test_only_valid_model_topics_can_select_evidence(
     question = "現地への行き先を教えて"
     response = client.post(PATH, json={"eventId": 25, "question": question}).json()
     assert response["citations"] == expected
-    assert response["notInSource"] is (not expected)
+    assert response["notInSource"] is True
     messages = provider.await_args.args[0]
     assert messages[-1]["content"] == question
     assert "新村" not in str(messages)
@@ -171,6 +171,51 @@ def test_reservation_status_question_can_use_boolean_fact(helper, question):
     response = client.post(PATH, json={"eventId": 25, "question": question}).json()
     assert response["notInSource"] is False
     assert response["citations"] == [{"field": "reservation", "value": "要予約"}]
+
+
+@pytest.mark.parametrize("value, expected", [(False, "予約不要"), (True, "要予約"), (None, None)])
+def test_reservation_status_uses_only_reported_boolean_values(helper, value, expected):
+    client, _, query = helper
+    query.execute.return_value = SimpleNamespace(data=[{"reservation_required": value}])
+    response = client.post(PATH, json={"eventId": 25, "question": "予約は必要ですか？"}).json()
+    assert response["notInSource"] is (expected is None)
+    assert response["citations"] == (
+        [{"field": "reservation", "value": expected}] if expected else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "answer", "citation"),
+    [
+        (
+            "2026-11-25T15:00:00+00:00",
+            "2026-12-04T15:00:00+00:00",
+            "2026年11月26日～12月5日",
+            "2026-11-26T00:00:00+09:00 ～ 2026-12-05T00:00:00+09:00",
+        ),
+        (
+            "2026-11-28T16:00:00+00:00",
+            "2026-11-29T02:00:00+00:00",
+            "2026年11月29日",
+            "2026-11-29T01:00:00+09:00 ～ 2026-11-29T11:00:00+09:00",
+        ),
+        (
+            "2026-12-30T15:00:00+00:00",
+            "2026-12-31T15:00:00+00:00",
+            "2026年12月31日～2027年1月1日",
+            "2026-12-31T00:00:00+09:00 ～ 2027-01-01T00:00:00+09:00",
+        ),
+    ],
+)
+def test_date_answer_is_natural_japanese_and_citation_stays_kst_iso(
+    helper, start, end, answer, citation
+):
+    client, _, query = helper
+    query.execute.return_value = SimpleNamespace(data=[{"start_date": start, "end_date": end}])
+    response = client.post(PATH, json={"eventId": 25, "question": "開催期間はいつですか？"}).json()
+    assert response["answer"] == f"開催期間：{answer}"
+    assert response["citations"] == [{"field": "date", "value": citation}]
+    assert response["notInSource"] is False
 
 
 def test_reservation_status_and_unconfirmed_method_keep_status_citation(helper):

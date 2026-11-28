@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from datetime import date
 from typing import Any
 
 from openai import OpenAIError
@@ -84,14 +85,28 @@ def _facts(row: dict[str, Any]) -> dict[EventFact, str | None]:
     address = _text(row.get("address_ja")) or _text(row.get("address"))
     fee = _text(row.get("fee_ja")) or _text(row.get("fee"))
     reservation = row.get("reservation_required")
+    reservation_text = None
+    if isinstance(reservation, bool):
+        reservation_text = "要予約" if reservation else "予約不要"
     return {
+        # Citations retain the exact KST ISO values; the answer is localized below.
         "date": dates or None,
         "hours": _text(row.get("hours_ja")) or _text(row.get("hours")),
         "venue": " · ".join(value for value in (venue, address) if value) or None,
         "fee": "無料" if row.get("is_free") is True else fee,
         "officialUrl": http_url(row.get("official_url")),
-        "reservation": "要予約" if reservation is True else None,
+        "reservation": reservation_text,
     }
+
+
+def _date_answer(value: str) -> str:
+    days = list(dict.fromkeys(date.fromisoformat(part[:10]) for part in value.split(" ～ ")))
+    first = days[0]
+    labels = [f"{first.year}年{first.month}月{first.day}日"]
+    for day in days[1:]:
+        year = f"{day.year}年" if day.year != first.year else ""
+        labels.append(f"{year}{day.month}月{day.day}日")
+    return "～".join(labels)
 
 
 async def _classify(question: str) -> list[EventFact]:
@@ -150,7 +165,7 @@ async def answer_event_question(db: Client, event_id: int, question: str) -> Eve
     ):
         try:
             fields = await _classify(question)
-            unresolved = not fields
+            # A suggested topic does not resolve a question with no keyword match.
         except (OpenAIError, TimeoutError, ValueError, IndexError) as exc:
             logger.info("Event helper classification unavailable (%s)", type(exc).__name__)
 
@@ -160,7 +175,10 @@ async def answer_event_question(db: Client, event_id: int, question: str) -> Eve
         if (value := facts[field])
     ]
     missing = unresolved or not citations or len(citations) < len(set(fields))
-    lines = [f"{_LABELS[citation.field]}：{citation.value}" for citation in citations]
+    lines = []
+    for citation in citations:
+        value = _date_answer(citation.value) if citation.field == "date" else citation.value
+        lines.append(f"{_LABELS[citation.field]}：{value}")
     if missing:
         lines.append("掲載情報では確認できない内容があります。")
     return EventHelperResponse(
