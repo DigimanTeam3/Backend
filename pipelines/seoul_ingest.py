@@ -30,6 +30,7 @@ from postgrest import ReturnMethod
 from app.core.config import get_settings
 from app.core.mapping import SEOUL_GU_TO_AREA, map_seoul_area, map_seoul_category
 from app.core.time import KST, now_kst
+from app.core.urls import http_url
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +267,7 @@ def parse_row(row: Mapping[str, Any], *, now: datetime | None = None) -> dict[st
         "lng": lng,
         "image_url": _text(row, "MAIN_IMG") or None,
         "organizer": _fit("organizer", _text(row, "ORG_NAME")),
-        "official_url": _text(row, "HMPG_ADDR") or _text(row, "ORG_LINK") or None,
+        "official_url": http_url(row.get("HMPG_ADDR")) or http_url(row.get("ORG_LINK")),
         # The whole source row, with surrounding whitespace removed (input for AI features).
         "source_data": {
             key: (value.strip() if isinstance(value, str) else value)

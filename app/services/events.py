@@ -21,6 +21,7 @@ from supabase import Client
 from app.core.exceptions import AppError
 from app.core.mapping import VALID_AREAS, VALID_CATEGORIES
 from app.core.time import kst_day_start_utc, parse_datetime, to_kst_iso, utcnow
+from app.core.urls import http_url
 from app.schemas.base import PageResponse
 from app.schemas.event import (
     EventDetail,
@@ -492,6 +493,6 @@ def get_event_detail(db: Client, event_id: int, user_id: int | None) -> EventDet
         else int(row["verification_radius"]),
         mission_count=mission_count,
         my_participation_status=status,
-        official_url=row.get("official_url") or None,
+        official_url=http_url(row.get("official_url")),  # never javascript:, data:, ...
         organizer=row.get("organizer") or None,
     )

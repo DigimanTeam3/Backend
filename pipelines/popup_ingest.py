@@ -26,6 +26,7 @@ import httpx
 
 from app.core.mapping import SEOUL_GU_TO_AREA, EventCategory, map_seoul_area
 from app.core.time import KST, now_kst
+from app.core.urls import http_url
 from pipelines import seoul_ingest
 from pipelines.seoul_ingest import UNKNOWN_VENUE, _fit, _iso, _text
 
@@ -74,11 +75,6 @@ def _parse_date(value: Any) -> datetime | None:
         return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=KST)
     except ValueError:
         return None
-
-
-def _http_url(value: Any) -> str | None:
-    text = value.strip() if isinstance(value, str) else ""
-    return text if re.match(r"https?://", text) else None
 
 
 def district(address: str) -> str:
@@ -150,9 +146,9 @@ def parse_record(
         "description": "",
         "lat": lat,
         "lng": lng,
-        "image_url": _http_url(record.get("imageUrl")),
+        "image_url": http_url(record.get("imageUrl")),
         "organizer": _fit("organizer", _text(record, "brandName")),
-        "official_url": _http_url(source.get("url")),
+        "official_url": http_url(source.get("url")),
         "source_data": dict(record),
         "synced_at": stamp,
         "updated_at": stamp,

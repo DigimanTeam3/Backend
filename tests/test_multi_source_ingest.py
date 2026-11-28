@@ -947,3 +947,46 @@ def test_run_seed_refuses_a_bad_curated_file_and_writes_none_of_it(
     assert seeded("--dry-run", "--skip-translate", "--curated-file", str(path)) == 0
     assert "curated seed (dry run): rows=1 ended=0 would_write=1" in capsys.readouterr().out
     assert len(_events(db, "curated")) == 1
+
+
+# --------------------------------------------------------------------------
+# official_url is stored only when it is an http(s) address
+# --------------------------------------------------------------------------
+
+
+def test_seoul_culture_stores_only_http_official_urls() -> None:
+    row = {
+        "TITLE": "서울 겨울 축제",
+        "CODENAME": "축제-문화/예술",
+        "GUNAME": "중구",
+        "PLACE": "서울광장",
+        "STRTDATE": "2026-11-20 00:00:00.0",
+        "END_DATE": "2026-12-31 00:00:00.0",
+        "HMPG_ADDR": "javascript:alert(1)",
+        "ORG_LINK": " https://culture.seoul.go.kr/x ",
+    }
+    event = seoul_ingest.parse_row(row, now=NOW)
+    assert event is not None and event["official_url"] == "https://culture.seoul.go.kr/x"
+    event = seoul_ingest.parse_row({**row, "ORG_LINK": "data:text/html,x"}, now=NOW)
+    assert event is not None and event["official_url"] is None
+
+
+def test_reservation_stores_only_http_official_urls() -> None:
+    event = seoul_reservation_ingest.parse_row(
+        _reservation_row(SVCURL="javascript:alert(1)"), now=NOW
+    )
+    assert event is not None and event["official_url"] is None
+    event = seoul_reservation_ingest.parse_row(
+        _reservation_row(SVCURL="HTTPS://yeyak.seoul.go.kr/web/x"), now=NOW
+    )
+    assert event is not None and event["official_url"] == "HTTPS://yeyak.seoul.go.kr/web/x"
+
+
+def test_popup_stores_only_http_official_and_image_urls() -> None:
+    record = _popup_record(
+        source={"name": "팝플리", "type": "platform", "url": "javascript:alert(1)"},
+        imageUrl="data:image/png;base64,AAAA",
+    )
+    event = popup_ingest.parse_record(record, now=NOW)
+    assert event is not None
+    assert event["official_url"] is None and event["image_url"] is None
