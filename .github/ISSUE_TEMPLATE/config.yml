@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Backend API contract
+    url: https://github.com/DigimanTeam3/Backend/issues/3
+    about: Review the current backend contract and frontend alignment.

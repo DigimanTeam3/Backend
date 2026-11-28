@@ -1,0 +1,17 @@
+name: 기능 제안
+description: 새 사용자 기능 또는 API 변경 제안
+type: Feature
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 사용자 상황과 원하는 결과
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 완료 조건과 API·프론트 영향
+    validations:
+      required: true

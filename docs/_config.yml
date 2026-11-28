@@ -1,0 +1,4 @@
+title: DigiMan Team 3 Backend
+description: Backend API and integration guide
+exclude:
+  - SERVICE_PLAN.md
