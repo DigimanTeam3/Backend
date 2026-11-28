@@ -33,11 +33,12 @@ from app.services.geo import haversine_meters
 
 SUMMARY_COLUMNS = (
     "id,title,title_ja,category,start_date,end_date,venue_name,venue_name_ja,"
-    "lat,lng,image_url,is_free"
+    "lat,lng,image_url,is_free,source,raw_category"
 )
 DETAIL_COLUMNS = (
     SUMMARY_COLUMNS + ",address,address_ja,hours,hours_ja,fee,fee_ja,reservation_required,"
-    "how_to_join,how_to_join_ja,description,description_ja,verification_radius"
+    "how_to_join,how_to_join_ja,description,description_ja,verification_radius,"
+    "official_url,organizer"
 )
 
 FETCH_CHUNK = 1000  # Supabase's default max rows per request
@@ -324,6 +325,8 @@ def _summary_fields(row: dict[str, Any], companion_count: int) -> dict[str, Any]
         "image_url": row.get("image_url"),
         "is_free": bool(row.get("is_free")),
         "companion_count": companion_count,
+        "source": row.get("source"),
+        "raw_category": row.get("raw_category") or None,
     }
 
 
@@ -489,4 +492,6 @@ def get_event_detail(db: Client, event_id: int, user_id: int | None) -> EventDet
         else int(row["verification_radius"]),
         mission_count=mission_count,
         my_participation_status=status,
+        official_url=row.get("official_url") or None,
+        organizer=row.get("organizer") or None,
     )

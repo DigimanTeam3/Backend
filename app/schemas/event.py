@@ -11,8 +11,8 @@ from app.schemas.base import CamelModel
 ParticipationStatus = Literal["joined", "verified", "completed"]
 
 
-class EventSummary(CamelModel):
-    """One event card (S02 home, S03 search, S04 map)."""
+class _EventCard(CamelModel):
+    """The card keys every event response starts with, in wire order."""
 
     id: int
     title: str
@@ -29,13 +29,28 @@ class EventSummary(CamelModel):
     companion_count: int = 0
 
 
-class EventListItem(EventSummary):
+# Origin keys come after the keys each response already had, so no existing key moves.
+# `source` is the stored feed name (`seed`, `seoul_culture`, `seoul_reservation`,
+# `popup_map_kr`, `kto_tour`, `curated`, `manual`); `raw_category` is the feed's own class
+# (pop-ups: `팝업/뷰티` and so on), null when the row has none.
+
+
+class EventSummary(_EventCard):
+    """One event card (S04 map, and the event inside concierge results)."""
+
+    source: str | None = None
+    raw_category: str | None = None
+
+
+class EventListItem(_EventCard):
     """Item of `GET /api/events`: distance in meters when `lat`+`lng` were given, else null."""
 
     distance: int | None = None
+    source: str | None = None
+    raw_category: str | None = None
 
 
-class EventDetail(EventSummary):
+class EventDetail(_EventCard):
     """`GET /api/events/{eventId}` (S05)."""
 
     address: str
@@ -52,6 +67,10 @@ class EventDetail(EventSummary):
     verification_radius: int
     mission_count: int = 0
     my_participation_status: ParticipationStatus | None = None
+    source: str | None = None
+    raw_category: str | None = None
+    official_url: str | None = None
+    organizer: str | None = None
 
 
 class EventMapResponse(CamelModel):

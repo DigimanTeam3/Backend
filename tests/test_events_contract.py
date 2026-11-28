@@ -60,9 +60,13 @@ SUMMARY_KEYS = {
     "imageUrl",
     "isFree",
     "companionCount",
+    "source",
+    "rawCategory",
 }
 LIST_ITEM_KEYS = SUMMARY_KEYS | {"distance"}
 DETAIL_KEYS = SUMMARY_KEYS | {
+    "officialUrl",
+    "organizer",
     "address",
     "addressJa",
     "hours",
@@ -866,6 +870,8 @@ def test_list_item_values_are_camel_case_and_kst(
         "isFree": False,
         "companionCount": 2,
         "distance": None,
+        "source": "seed",
+        "rawCategory": "축제-문화/예술",
     }
     null_coords = next(i for i in body["items"] if i["id"] == 4)
     assert null_coords["lat"] is None and null_coords["lng"] is None
@@ -1388,6 +1394,10 @@ def test_detail_shape_and_values_anonymous(client: TestClient, fake_db: _FakeSup
         "verificationRadius": 500,
         "missionCount": 2,  # the unpublished mission is not counted
         "myParticipationStatus": None,
+        "source": "seed",
+        "rawCategory": "축제-문화/예술",
+        "officialUrl": None,
+        "organizer": None,  # stored as ""
     }
     assert KST_ISO.match(body["startDate"])
 
@@ -1976,3 +1986,63 @@ def test_authorize_url_rejects_bad_redirect_uri(client: TestClient, params: dict
 def test_authorize_url_not_configured(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     _set_env(monkeypatch, "LINE_CHANNEL_ID", "")
     _assert_error(_authorize(client, redirectUri=REDIRECT_URI), 503, "LINE_NOT_CONFIGURED")
+
+
+# --------------------------------------------------------------------------
+# Origin keys (additive): source, rawCategory, officialUrl, organizer
+# --------------------------------------------------------------------------
+
+_CARD_ORDER = [
+    "id", "title", "titleJa", "category", "startDate", "endDate", "venueName",
+    "venueNameJa", "lat", "lng", "imageUrl", "isFree", "companionCount",
+]  # fmt: skip
+_DETAIL_ORDER = _CARD_ORDER + [
+    "address", "addressJa", "hours", "hoursJa", "fee", "feeJa", "reservationRequired",
+    "howToJoin", "howToJoinJa", "description", "descriptionJa", "verificationRadius",
+    "missionCount", "myParticipationStatus",
+]  # fmt: skip
+
+
+def _add_popup(fake_db: _FakeSupabase, now: datetime) -> None:
+    fake_db.tables["events"].append(
+        _event(
+            9,
+            now,
+            source="popup_map_kr",
+            category="exhibition",
+            raw_category="팝업/뷰티",
+            official_url="https://popply.co.kr/popup/6551",
+            organizer="상수리나무 아래",
+            is_free=True,
+        )
+    )
+
+
+def test_origin_keys_come_after_every_existing_key(
+    client: TestClient, fake_db: _FakeSupabase, now: datetime
+) -> None:
+    _add_popup(fake_db, now)
+    item = client.get("/api/events").json()["items"][0]
+    assert list(item) == [*_CARD_ORDER, "distance", "source", "rawCategory"]
+    map_item = client.get("/api/events/map").json()["items"][0]
+    assert list(map_item) == [*_CARD_ORDER, "source", "rawCategory"]
+    detail = client.get("/api/events/9").json()
+    assert list(detail) == [*_DETAIL_ORDER, "source", "rawCategory", "officialUrl", "organizer"]
+
+
+def test_origin_keys_carry_the_stored_values(
+    client: TestClient, fake_db: _FakeSupabase, now: datetime
+) -> None:
+    _add_popup(fake_db, now)
+    fake_db.tables["events"].append(_event(10, now, source="kto_tour", raw_category=""))
+    items = {i["id"]: i for i in client.get("/api/events", params={"size": 100}).json()["items"]}
+    assert (items[9]["source"], items[9]["rawCategory"]) == ("popup_map_kr", "팝업/뷰티")
+    assert (items[10]["source"], items[10]["rawCategory"]) == ("kto_tour", None)
+    assert items[9]["category"] == "exhibition"  # category and its three values are unchanged
+    map_items = {i["id"]: i for i in client.get("/api/events/map").json()["items"]}
+    assert map_items[9]["source"] == "popup_map_kr"
+
+    detail = client.get("/api/events/9").json()
+    assert detail["officialUrl"] == "https://popply.co.kr/popup/6551"
+    assert detail["organizer"] == "상수리나무 아래"
+    assert (detail["source"], detail["rawCategory"]) == ("popup_map_kr", "팝업/뷰티")

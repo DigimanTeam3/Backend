@@ -56,6 +56,7 @@ USER_B = 8
 SUMMARY_KEYS = {
     "id", "title", "titleJa", "category", "startDate", "endDate", "venueName",
     "venueNameJa", "lat", "lng", "imageUrl", "isFree", "companionCount",
+    "source", "rawCategory",
 }  # fmt: skip
 FILTER_KEYS = {"dateFrom", "dateTo", "area", "category", "companion", "keywords"}
 RESPONSE_KEYS = {

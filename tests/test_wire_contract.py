@@ -954,6 +954,9 @@ SPEC_EVENT_LIST_ITEM_KEYS = frozenset(
         "distance",
     }
 )
+# Keys added after the SPEC examples (FIX3 part C): where an event comes from.
+ADDED_EVENT_SUMMARY_KEYS = frozenset({"source", "rawCategory"})
+ADDED_EVENT_DETAIL_KEYS = ADDED_EVENT_SUMMARY_KEYS | {"officialUrl", "organizer"}
 # SPEC §3.3 example keys.
 SPEC_EVENT_DETAIL_KEYS = (SPEC_EVENT_LIST_ITEM_KEYS - {"distance"}) | {
     "address",
@@ -1001,7 +1004,8 @@ def test_event_list_runtime_item_keys_match_spec(
     d6_client: TestClient, d6_events: _FakeSupabase
 ) -> None:
     items = d6_client.get("/api/events?lat=37.5582&lng=126.9370").json()["items"]
-    assert [set(item) for item in items] == [set(SPEC_EVENT_LIST_ITEM_KEYS)] * 2
+    expected = set(SPEC_EVENT_LIST_ITEM_KEYS | ADDED_EVENT_SUMMARY_KEYS)
+    assert [set(item) for item in items] == [expected] * 2
 
 
 def test_event_list_runtime_json_has_no_snake_case_and_kst(
@@ -1017,7 +1021,7 @@ def test_event_detail_runtime_keys_match_spec(
 ) -> None:
     body = d6_client.get("/api/events/1").json()
     assert (set(body), _snake_keys(body), body["missionCount"]) == (
-        set(SPEC_EVENT_DETAIL_KEYS),
+        set(SPEC_EVENT_DETAIL_KEYS | ADDED_EVENT_DETAIL_KEYS),
         [],
         2,
     )
