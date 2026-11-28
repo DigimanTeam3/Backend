@@ -346,7 +346,7 @@ def test_popup_record_maps_to_event_columns() -> None:
     assert (event["area"], event["region"]) == ("yongsan-yeouido", "영등포구")
     assert event["official_url"] == "https://popply.co.kr/popup/6551"
     assert event["image_url"].startswith("https://d8nffddmkwqeq.cloudfront.net/")
-    assert event["is_free"] is False and event["fee"] == popup_ingest.FEE_UNKNOWN
+    assert event["is_free"] is True and event["fee"] is None and event["fee_ja"] is None
     assert event["end_date"] == "2026-12-03T23:59:59+09:00"
     kept = event["source_data"]
     assert kept["confidence"] == 0.82 and kept["verificationStatus"] == "auto_parsed"
@@ -399,7 +399,9 @@ def test_popup_upsert_twice_inserts_nothing_the_second_time(db: _FakeSupabase) -
     first = seoul_ingest.upsert_events(db, popup_ingest.transform_records(records, now=NOW)[0])
     second = seoul_ingest.upsert_events(db, popup_ingest.transform_records(records, now=NOW)[0])
     assert first["inserted"] == 2 and second == {"inserted": 0, "updated": 2, "duplicates": 0}
-    assert len(_events(db, "popup_map_kr")) == 2
+    stored = _events(db, "popup_map_kr")
+    assert len(stored) == 2
+    assert all(row["is_free"] and row["fee"] is None and row["fee_ja"] is None for row in stored)
 
 
 def test_popup_fetch_errors_are_short_and_retried(monkeypatch: pytest.MonkeyPatch) -> None:

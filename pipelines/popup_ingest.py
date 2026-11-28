@@ -51,8 +51,9 @@ POPUP_CATEGORY_TO_CATEGORY: dict[str, EventCategory] = {
 }
 DEFAULT_POPUP_CATEGORY: EventCategory = "exhibition"
 
-# `events.is_free` is NOT NULL and the source says nothing about price, so the row
-# does not claim to be free and points to the official listing instead.
+# Pop-ups are free to enter (owner's decision, 2026-11-28 16:08 KST), so rows are stored
+# with `is_free=true` and no fee text. These texts are used by `tour_ingest`, whose list
+# gives no price.
 FEE_UNKNOWN = "요금은 공식 안내를 확인하세요"
 FEE_UNKNOWN_JA = "料金は公式案内をご確認ください"
 
@@ -107,7 +108,7 @@ def parse_record(
 ) -> dict[str, Any] | None:
     """One record -> a dict of `events` columns, or None without an id, title or start.
 
-    No `*_ja` column but `fee_ja` is written, so an update keeps translations.
+    No `*_ja` column but `fee_ja` (always null) is written, so an update keeps translations.
     Every dict has the same keys.
     """
     record_id = _text(record, "id")
@@ -142,9 +143,9 @@ def parse_record(
         "venue_name": _fit("venue_name", _text(venue, "name") or address or UNKNOWN_VENUE),
         "address": _fit("address", address),
         "hours": None,
-        "is_free": False,
-        "fee": FEE_UNKNOWN,
-        "fee_ja": FEE_UNKNOWN_JA,
+        "is_free": True,
+        "fee": None,
+        "fee_ja": None,
         "how_to_join": None,
         "description": "",
         "lat": lat,
