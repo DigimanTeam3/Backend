@@ -1964,6 +1964,7 @@ def test_authorize_url_with_code_challenge(client: TestClient) -> None:
         "state": body["state"],
         "scope": "profile openid",
         "nonce": body["nonce"],
+        "bot_prompt": "aggressive",
         "code_challenge": "challenge-abc",
         "code_challenge_method": "S256",
     }
@@ -1974,6 +1975,7 @@ def test_authorize_url_without_code_challenge(client: TestClient) -> None:
     query = parse_qs(urlsplit(body["url"]).query)
     assert "code_challenge" not in query and "code_challenge_method" not in query
     assert query["state"] == [body["state"]] and query["nonce"] == [body["nonce"]]
+    assert query["bot_prompt"] == ["aggressive"]
     other = _authorize(client, redirectUri=REDIRECT_URI).json()
     assert other["state"] != body["state"] and other["nonce"] != body["nonce"]
 

@@ -38,6 +38,8 @@ from app.schemas.auth import (
 logger = logging.getLogger(__name__)
 
 AUTHORIZE_URL = "https://access.line.me/oauth2/v2.1/authorize"
+# Offer the linked official account as a friend after consent, so LINE alerts can reach the user.
+LINE_BOT_PROMPT = "aggressive"
 TOKEN_URL = "https://api.line.me/oauth2/v2.1/token"
 VERIFY_URL = "https://api.line.me/oauth2/v2.1/verify"
 LINE_ISSUER = "https://access.line.me"
@@ -127,6 +129,7 @@ def build_authorize_url(
         "state": state,
         "scope": LINE_SCOPE,
         "nonce": nonce,
+        "bot_prompt": LINE_BOT_PROMPT,
     }
     if code_challenge:
         params["code_challenge"] = code_challenge
