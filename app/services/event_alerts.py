@@ -205,14 +205,14 @@ def _push(push: Pusher, to: str, text: str, notification_id: Any, counts: AlertC
 
 
 # ---- the run ------------------------------------------------------------------
-_OLDEST = datetime.min.replace(tzinfo=UTC)
+_LAST = datetime.max.replace(tzinfo=UTC)
 
 
-def _newest_first(event: dict[str, Any]) -> tuple[float, int]:
-    """Sort key: latest start date first, then highest id. No start date sorts last."""
+def _soonest_first(event: dict[str, Any]) -> tuple[datetime, int]:
+    """Sort key: earliest start date first, then lowest id. No start date sorts last."""
     value = event.get("start_date")
-    start = as_utc(parse_datetime(str(value))) if value else _OLDEST
-    return (-start.timestamp(), -int(event["id"]))
+    start = as_utc(parse_datetime(str(value))) if value else _LAST
+    return (start, int(event["id"]))
 
 
 def notify_events(
@@ -228,8 +228,9 @@ def notify_events(
 ) -> AlertCounts:
     """Match, write rows and push. With `dry_run` nothing is written or sent.
 
-    At most `max_rows_per_user` new rows per user: the newest events (latest start date,
-    then highest id) win, the rest are counted as skipped. The push limits apply after.
+    At most `max_rows_per_user` new rows per user: the events that start soonest
+    (earliest start date, then lowest id) win, the rest are counted as skipped. The push
+    limits apply after.
     `push` is None when no token is configured: rows are written, pushes are skipped.
     `skipped` counts matches over the row cap and new rows that got no push (guest,
     a push limit reached, no token). A dry run reports the row cap only.
@@ -252,7 +253,7 @@ def notify_events(
 
     existing = _existing_pairs(client, sorted({key[1] for key in matches}))
     fresh = [(key, value) for key, value in matches.items() if key not in existing]
-    fresh.sort(key=lambda item: _newest_first(item[1][1]))
+    fresh.sort(key=lambda item: _soonest_first(item[1][1]))
     rows_per_user: dict[Any, int] = {}
     kept = []
     for item in fresh:

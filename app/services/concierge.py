@@ -921,15 +921,27 @@ _FREE_WORDS: tuple[str, ...] = ("入場無料", "無料", "無償", "タダ", "�
 _FREE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![0-9０-９,，.．])[0０]円"),  # 0円, never the end of 100円 or 1,000円
     re.compile(r"무료(?![하한해했함])"),  # 무료하다 / 무료한 means "bored"
-    re.compile(r"(?<![A-Za-z-])free(?![A-Za-z-])", re.IGNORECASE),  # not barrier-free
+    re.compile(r"(?<![A-Za-z-])free(?![A-Za-z])", re.IGNORECASE),  # not barrier-free
 )
 _KO_BORED_RE = re.compile(r"무료[하한해했함][가-힣]*")
-# Price does not matter, or "free" is negated: the free word is removed, no filter is set.
-_PRICE_INDIFFERENT_RE = re.compile(
-    "有料|問わず|不問|じゃなくても|でなくても|じゃなくていい|でなくていい"
-    "|유료|아니어도|아니라도|아니여도|상관없|상관 없|관계없"
+# "Price does not matter" or a negated free word: the free word is removed from the
+# keywords and no filter is set. The indifference or negation word must follow the price
+# word with at most a few particles between them, so that it is about the price:
+# 有料・無料問わず, 無料じゃなくても, 무료가 아니어도, 무료든 유료든 상관없어요 match, while
+# ジャンル問わず無料, 週末じゃなくてもいいので無料, 장소 상관없이 무료 and 有料のは要りません
+# do not (there the word is about something else).
+_PRICE_WORD = "(?:無料|有料|料金|値段|무료|유료|가격)"
+_PRICE_GAP = r"[・、,，/／\sはをもでとが든이도는은가]{0,3}"
+_PRICE_RELEASE_RE = re.compile(
+    _PRICE_WORD
+    + _PRICE_GAP
+    + "(?:問わず|不問|じゃなくても|でなくても|ではなくても|じゃなくていい|でなくていい"
+    + "|ではなくていい|아니어도|아니라도|아니여도|상관없|상관 없|관계없)"
+    + "|(?:無料|有料)でも(?:無料|有料)"
+    + "|有料でも(?:いい|大丈夫|構わ|OK)"
+    + r"|(?:무료|유료)(?:든|이든|도)\s*(?:무료|유료)"
+    + r"|유료(?:도|여도|라도)\s*(?:괜찮|돼|상관)"
 )
-_PAID_RE = re.compile("有料|유료")
 
 
 def _strip_free(text: str) -> tuple[bool, str]:
@@ -951,13 +963,12 @@ def _strip_free(text: str) -> tuple[bool, str]:
 
 def free_requested(text: str) -> bool:
     """True when `text` asks for free events only (not "free or paid", not negated)."""
-    return _strip_free(text)[0] and not _PRICE_INDIFFERENT_RE.search(text)
+    return _strip_free(text)[0] and not _price_released(text)
 
 
 def _price_released(text: str) -> bool:
     """True when `text` says price does not matter, lifting a free request made earlier."""
-    mentions_price = _strip_free(text)[0] or bool(_PAID_RE.search(text))
-    return mentions_price and bool(_PRICE_INDIFFERENT_RE.search(text))
+    return _PRICE_RELEASE_RE.search(text) is not None
 
 
 def _wants_free(text: str, history: list[ChatTurn]) -> bool:

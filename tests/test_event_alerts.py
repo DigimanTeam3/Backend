@@ -407,7 +407,7 @@ def _capped(db: _FakeSupabase, events: list[dict[str, Any]], push: Any, *, dry_r
     )
 
 
-def test_row_cap_writes_the_newest_events_and_skips_the_rest(db: _FakeSupabase) -> None:
+def test_row_cap_writes_the_soonest_events_and_skips_the_rest(db: _FakeSupabase) -> None:
     user = _user(db, "U1")
     _condition(db, user)
     events = _thirty_events(db)
@@ -418,8 +418,23 @@ def test_row_cap_writes_the_newest_events_and_skips_the_rest(db: _FakeSupabase) 
     assert counts.as_dict() == {
         "matched": 30, "written": 20, "pushed": 20, "skipped": 10, "failed": 0,
     }  # fmt: skip
-    newest = sorted(events, key=lambda e: (e["start_date"], e["id"]), reverse=True)[:20]
-    assert {row["event_id"] for row in db.rows("notifications")} == {e["id"] for e in newest}
+    soonest = sorted(events, key=lambda e: (e["start_date"], e["id"]))[:20]
+    assert {row["event_id"] for row in db.rows("notifications")} == {e["id"] for e in soonest}
+
+
+def test_row_cap_breaks_a_start_date_tie_by_the_lower_id(db: _FakeSupabase) -> None:
+    _condition(db, _user(db, "U1"))
+    same = {"start_date": "2026-12-01T10:00:00+09:00", "end_date": "2026-12-01T20:00:00+09:00"}
+    events = [_event(db, n, **same) for n in range(3)]
+    counts = notify_events(
+        db, events, push=None, frontend_base_url=BASE, max_per_user=3, max_per_run=50,
+        max_rows_per_user=2,
+    )  # fmt: skip
+    assert counts.written == 2
+    assert sorted(r["event_id"] for r in db.rows("notifications")) == [
+        events[0]["id"],
+        events[1]["id"],
+    ]
 
 
 def test_row_cap_dry_run_reports_the_same_numbers(db: _FakeSupabase) -> None:

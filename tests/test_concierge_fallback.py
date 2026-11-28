@@ -1934,6 +1934,16 @@ def test_messages_free_filter_on_the_fallback_path(
         ("無料じゃなくてもいい", False),
         ("無料でなくても大丈夫", False),
         ("展示だけでなく公演も無料で", True),  # だけでなく is "not only", not a negation
+        ("無料・有料を問わず", False),
+        ("무료가 아니어도 괜찮아요", False),
+        ("有料でもいいです、無料なら嬉しい", False),
+        # the indifference or negation word belongs to something else: still free only
+        ("ジャンル問わず無料の展示", True),
+        ("週末じゃなくてもいいので無料の展示", True),
+        ("장소 상관없이 무료 전시", True),
+        ("有料のは嫌、無料だけ", True),
+        ("유료 말고 무료로", True),
+        ("無料で場所問わず", True),
         ("무료 아니어도 돼요", False),
         ("무료든 유료든 상관없어요", False),
         # (b) 무료하다 means "bored"
@@ -1944,6 +1954,8 @@ def test_messages_free_filter_on_the_fallback_path(
         ("무료로", True),
         # (b) compounds with -free are not about price
         ("barrier-free", False),
+        ("free-entry exhibition", True),
+        ("free-admission", True),
         ("tax-free shopping", False),
     ],
 )
@@ -2003,6 +2015,23 @@ def test_messages_free_from_an_earlier_user_turn_survives_a_clarify_turn(
         {"role": "assistant", "content": "いつ行きますか？"},
     ]
     body = _ask(client, "いつでも", history).json()
+    _assert_speaking(body, [4])
+
+
+def test_messages_a_later_turn_against_paid_keeps_the_earlier_free_request(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+) -> None:
+    _set_paid(fake_db, 8)
+    _patch_seam(monkeypatch, "request_extraction", returns=_extracted(category="exhibition"))
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("どうぞ。", {}))
+    history = [
+        {"role": "user", "content": "無料の展示ある？"},
+        {"role": "assistant", "content": "いつ行きますか？"},
+    ]
+    body = _ask(client, "有料のは要りません", history).json()
     _assert_speaking(body, [4])
 
 
