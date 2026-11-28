@@ -16,6 +16,7 @@ import pytest
 from app.core.config import get_settings
 from app.core.time import KST
 from pipelines import (
+    curated_seed,
     popup_ingest,
     run_seed,
     seoul_ingest,
@@ -706,7 +707,8 @@ def test_run_seed_runs_reservation_after_culture_and_is_idempotent(
     assert "inserted=1 updated=0" in lines[2]
     assert lines[3].startswith("popup ingest: fetched=1 ") and "inserted=1 updated=0" in lines[3]
     assert lines[4].startswith("kto tour: fetched=1 ") and "inserted=1 updated=0" in lines[4]
-    assert lines[5].startswith("ja translation: skipped")
+    assert lines[5] == "curated seed: rows=0 ended=0 inserted=0 updated=0"
+    assert lines[6].startswith("ja translation: skipped")
     again = second.out.splitlines()
     assert all(line.endswith("inserted=0 updated=1") for line in again[2:5])
     assert len(_events(db, "seoul_reservation")) == 1
@@ -725,12 +727,20 @@ def test_run_seed_skip_flags_and_missing_key(
     assert "seoul reservation: skipped (SEOUL_OPEN_API_KEY is not set)" in out
     assert "kto tour: skipped (TOUR_API_KEY is not set)" in out
 
-    argv = ("--skip-seoul", "--skip-reservation", "--skip-popup", "--skip-tour", "--skip-translate")
+    argv = (
+        "--skip-seoul",
+        "--skip-reservation",
+        "--skip-popup",
+        "--skip-tour",
+        "--skip-curated",
+        "--skip-translate",
+    )
     assert seeded(*argv) == run_seed.EXIT_OK
     out = capsys.readouterr().out
     assert "seoul reservation: skipped (--skip-reservation)" in out
     assert "popup ingest: skipped (--skip-popup)" in out
     assert "kto tour: skipped (--skip-tour)" in out
+    assert "curated seed: skipped (--skip-curated)" in out
     assert [row["source"] for row in db.rows("events")] == ["seed"]
 
 
@@ -753,6 +763,7 @@ def test_run_seed_dry_run_writes_nothing(
     assert "seoul reservation (dry run): fetched=1 " in out and "would_write=1" in out
     assert "popup ingest (dry run): fetched=1 " in out
     assert "kto tour (dry run): fetched=1 " in out and "would_write=1" in out
+    assert "curated seed (dry run): rows=0 ended=0 would_write=0" in out
     assert db.rows("events") == []
 
 
@@ -801,3 +812,136 @@ def test_translation_selects_untranslated_rows_of_the_new_sources() -> None:
     )
     assert counts == {"selected": 1, "translated": 1, "failed": 0}
     assert _events(db, "seoul_reservation")[0]["title_ja"] == "白寅済家屋 展示解説"
+
+
+# --------------------------------------------------------------------------
+# Curated rows (the shipped file is empty; the rows below are test data only)
+# --------------------------------------------------------------------------
+
+
+def _curated_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "external_id": "test-only-curated-1",
+        "title": "테스트 전용 행사",
+        "title_ja": "テスト専用イベント",
+        "category": "festival",
+        "start_date": "2026-11-26",
+        "end_date": "2026-12-05",
+        "venue_name": "테스트 장소",
+        "address": "서울특별시 서대문구 테스트로 1",
+        "region": "서대문구",
+        "lat": 37.5582,
+        "lng": 126.937,
+        "is_free": True,
+        "official_url": "https://example.org/test-only",
+        "source_note": "test fixture, not a real event",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_shipped_curated_file_is_an_empty_list() -> None:
+    assert json.loads(curated_seed.DATA_PATH.read_text(encoding="utf-8")) == []
+    assert curated_seed.load_curated() == []
+
+
+def test_curated_row_maps_to_event_columns() -> None:
+    (event,) = curated_seed.validate_rows([_curated_row(venue_name_ja="テスト会場")])
+    assert (event["source"], event["external_id"]) == ("curated", "test-only-curated-1")
+    assert event["title_ja"] == "テスト専用イベント" and event["venue_name_ja"] == "テスト会場"
+    assert (event["area"], event["region"]) == ("mapo-seodaemun", "서대문구")
+    assert event["start_date"] == "2026-11-26T00:00:00+09:00"
+    assert event["end_date"] == "2026-12-05T23:59:59+09:00"
+    assert event["source_data"] == {
+        "source_note": "test fixture, not a real event",
+        "official_url": "https://example.org/test-only",
+    }
+    assert event["raw_category"] == "curated" and event["fee"] is None
+    other = curated_seed.validate_row(
+        2, _curated_row(external_id="x2", fee="5,000원", is_free=False)
+    )
+    assert set(other) == set(event)  # every row has the same keys
+
+
+def _without(field: str) -> dict[str, Any]:
+    row = _curated_row()
+    del row[field]
+    return row
+
+
+@pytest.mark.parametrize(
+    ("row", "field"),
+    [
+        (_curated_row(titel="typo"), "titel: unknown key"),
+        (_curated_row(external_id="Not A Slug"), "external_id"),
+        (_without("title_ja"), "title_ja"),
+        (_without("source_note"), "source_note"),
+        (_curated_row(category="popup"), "category"),
+        (_curated_row(region="과천시"), "region"),
+        (_curated_row(start_date="11/26"), "start_date"),
+        (_curated_row(start_date="2026-11-26T10:00:00"), "start_date"),  # no offset
+        (_curated_row(end_date="2026-11-01"), "end_date: is before start_date"),
+        (_curated_row(lat="37.5"), "lat/lng: must both be numbers"),
+        (_curated_row(lat=35.1, lng=129.0), "lat/lng: outside Seoul"),
+        (_curated_row(lat=126.937, lng=37.5582), "lat and lng look swapped"),
+        (_curated_row(is_free="yes"), "is_free"),
+        (_curated_row(fee="1,000원"), "fee: must be empty when is_free is true"),
+        (_curated_row(official_url="ftp://example.org/x"), "official_url"),
+        (_without("official_url"), "official_url"),
+        (_curated_row(image_url="javascript:alert(1)"), "image_url"),
+        (_curated_row(title="가" * 256), "title: longer than 255"),
+        ("not an object", "row: must be a JSON object"),
+    ],
+)
+def test_curated_file_is_refused_on_the_first_bad_row(row: Any, field: str) -> None:
+    good = _curated_row(external_id="test-only-good")
+    with pytest.raises(curated_seed.CuratedDataError) as caught:
+        curated_seed.validate_rows([good, row, _curated_row(external_id="never-checked")])
+    assert str(caught.value).startswith("row 2")
+    assert field in str(caught.value)
+
+
+def test_curated_file_level_errors(tmp_path: Any) -> None:
+    with pytest.raises(curated_seed.CuratedDataError, match="appears twice"):
+        curated_seed.validate_rows([_curated_row(), _curated_row()])
+    with pytest.raises(curated_seed.CuratedDataError, match="JSON list"):
+        curated_seed.validate_rows({"items": []})
+    broken = tmp_path / "broken.json"
+    broken.write_text("[{", encoding="utf-8")
+    with pytest.raises(curated_seed.CuratedDataError, match="not valid JSON"):
+        curated_seed.load_curated(broken)
+    with pytest.raises(curated_seed.CuratedDataError, match="file not found"):
+        curated_seed.load_curated(tmp_path / "missing.json")
+
+
+def test_curated_upsert_twice_inserts_nothing_the_second_time(
+    db: _FakeSupabase, tmp_path: Any
+) -> None:
+    path = tmp_path / "curated.json"
+    rows = [_curated_row(), _curated_row(external_id="test-only-curated-2")]
+    path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    first = seoul_ingest.upsert_events(db, curated_seed.load_curated(path, now=NOW))
+    second = seoul_ingest.upsert_events(db, curated_seed.load_curated(path, now=NOW))
+    assert first["inserted"] == 2 and second == {"inserted": 0, "updated": 2, "duplicates": 0}
+    assert len(_events(db, "curated")) == 2
+
+
+def test_run_seed_refuses_a_bad_curated_file_and_writes_none_of_it(
+    seeded: Callable[..., int],
+    db: _FakeSupabase,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "curated.json"
+    path.write_text(json.dumps([_curated_row(), _curated_row(external_id="x", lat=1.0)]))
+    assert seeded("--skip-translate", "--curated-file", str(path)) == run_seed.EXIT_FAILED
+    captured = capsys.readouterr()
+    assert "error: curated seed failed: row 2 (x): lat/lng: outside Seoul" in captured.err
+    assert _events(db, "curated") == []
+
+    path.write_text(json.dumps([_curated_row()]))
+    assert seeded("--skip-translate", "--curated-file", str(path)) == run_seed.EXIT_OK
+    assert "curated seed: rows=1 ended=0 inserted=1 updated=0" in capsys.readouterr().out
+    assert seeded("--dry-run", "--skip-translate", "--curated-file", str(path)) == 0
+    assert "curated seed (dry run): rows=1 ended=0 would_write=1" in capsys.readouterr().out
+    assert len(_events(db, "curated")) == 1

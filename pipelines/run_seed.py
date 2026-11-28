@@ -10,7 +10,8 @@ Steps, each reporting its counts:
    (`source='seoul_reservation'`)
 4. the popup-map-kr pop-up store feed, no key (`source='popup_map_kr'`)
 5. when `TOUR_API_KEY` is set: KTO TourAPI Japanese festivals in Seoul (`source='kto_tour'`)
-6. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
+6. hand-checked rows from `pipelines/data/curated_events.json` (`source='curated'`)
+7. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
    of every ingested source that have none
 
 Every step has a `--skip-*` flag, and `--dry-run` writes nothing in any of them.
@@ -23,13 +24,20 @@ import argparse
 import sys
 from collections.abc import Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.time import KST, now_kst
 from app.db.supabase import get_supabase
-from pipelines import popup_ingest, seoul_ingest, seoul_reservation_ingest, tour_ingest
+from pipelines import (
+    curated_seed,
+    popup_ingest,
+    seoul_ingest,
+    seoul_reservation_ingest,
+    tour_ingest,
+)
 from pipelines.seoul_ingest import TRANSLATE_DEFAULT_LIMIT, SeoulApiError
 
 DEMO_SOURCE = "seed"
@@ -115,6 +123,7 @@ TRANSLATE_SOURCES: tuple[str, ...] = (
     seoul_reservation_ingest.SOURCE,
     popup_ingest.SOURCE,
     tour_ingest.SOURCE,
+    curated_seed.SOURCE,
 )
 
 EXIT_OK = 0
@@ -219,7 +228,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "Seed the KOREC Shinchon demo event and its two missions, then ingest Seoul "
             "cultural events and Seoul reservation programmes (when SEOUL_OPEN_API_KEY is "
             "set), pop-up stores, Korea Tourism festivals in Japanese (when TOUR_API_KEY is "
-            "set), and add Japanese titles (when OPENAI_API_KEY is set). Safe to run again."
+            "set) and hand-checked curated rows, and add Japanese titles (when OPENAI_API_KEY "
+            "is set). Safe to run again."
         ),
     )
     parser.add_argument(
@@ -235,6 +245,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--skip-tour", action="store_true", help="do not fetch KTO TourAPI festivals"
+    )
+    parser.add_argument(
+        "--skip-curated", action="store_true", help="do not load the curated rows file"
+    )
+    parser.add_argument(
+        "--curated-file",
+        type=Path,
+        default=curated_seed.DATA_PATH,
+        metavar="PATH",
+        help="curated rows to load (default: pipelines/data/curated_events.json)",
     )
     parser.add_argument(
         "--skip-translate", action="store_true", help="do not translate titles to Japanese"
@@ -352,11 +372,26 @@ def _ingest_tour(client: Any, settings: Settings, args: argparse.Namespace) -> N
     )
 
 
+def _seed_curated(client: Any, args: argparse.Namespace) -> None:
+    events = curated_seed.load_curated(args.curated_file)
+    summary = f"rows={len(events)} ended={curated_seed.count_ended(events)}"
+    if args.dry_run:
+        print(f"curated seed (dry run): {summary} would_write={len(events)}")
+        return
+    counts = seoul_ingest.upsert_events(client, events)
+    print(f"curated seed: {summary} inserted={counts['inserted']} updated={counts['updated']}")
+
+
 def _step(name: str, action: Any, settings: Settings) -> bool:
     """Run one ingest step. Returns False, after one error line, when it failed."""
     try:
         action()
-    except (SeoulApiError, popup_ingest.PopupApiError, tour_ingest.TourApiError) as exc:
+    except (
+        SeoulApiError,
+        popup_ingest.PopupApiError,
+        tour_ingest.TourApiError,
+        curated_seed.CuratedDataError,
+    ) as exc:
         _error(f"{name} failed: {seoul_ingest.redact(str(exc), *_secrets(settings))}")
         return False
     except Exception as exc:
@@ -432,7 +467,13 @@ def _run(args: argparse.Namespace) -> int:
     elif not _step("kto tour", lambda: _ingest_tour(client, settings, args), settings):
         exit_code = EXIT_FAILED
 
-    # 6. Japanese titles. This step never fails the run.
+    # 6. Hand-checked curated rows (a file that fails validation writes nothing).
+    if args.skip_curated:
+        print("curated seed: skipped (--skip-curated)")
+    elif not _step("curated seed", lambda: _seed_curated(client, args), settings):
+        exit_code = EXIT_FAILED
+
+    # 7. Japanese titles. This step never fails the run.
     if args.skip_translate or args.translate_limit == 0:
         print("ja translation: skipped")
     elif not settings.openai_api_key:

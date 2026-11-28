@@ -470,12 +470,13 @@ def test_seed_demo_twice_is_idempotent() -> None:
     assert all(m["required"] and m["event_id"] == event["id"] for m in missions)
 
 
-# Every step of run_seed that can reach the network.
+# Every step of run_seed after the demo seed (all but the curated file can reach the network).
 RUN_SEED_OFFLINE_FLAGS = [
     "--skip-seoul",
     "--skip-reservation",
     "--skip-popup",
     "--skip-tour",
+    "--skip-curated",
     "--skip-translate",
 ]
 
