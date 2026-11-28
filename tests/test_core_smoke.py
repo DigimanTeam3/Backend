@@ -478,6 +478,7 @@ RUN_SEED_OFFLINE_FLAGS = [
     "--skip-tour",
     "--skip-curated",
     "--skip-translate",
+    "--skip-notify",
 ]
 
 
