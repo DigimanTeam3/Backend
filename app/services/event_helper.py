@@ -34,6 +34,25 @@ _TERMS: dict[EventFact, tuple[str, ...]] = {
     "officialUrl": ("公式", "リンク", "url", "공식", "링크"),
     "reservation": ("予約", "事前申込", "예약"),
 }
+_RESERVATION_STATUS = re.compile(
+    r"(?:要予約|予約(?:が|は)?(?:必要|必須)|予約(?:の)?有無|予約が要る|予約しないと|"
+    r"事前申込(?:が|は)?(?:必要|必須)|예약(?:이|은)?(?:필요|필수))"
+)
+_RESERVATION_MENTION = re.compile(r"予約|事前申込|예약")
+_UNSUPPORTED_RESERVATION = re.compile(
+    r"(?:予約|事前申込|예약).{0,12}(?:方法|仕方|手順|電話|オンライン|ウェブ|web|"
+    r"できます|できる|するには|申し込み|申込先|受付|連絡先|링크|방법|어떻게)|"
+    r"(?:方法|仕方|手順|電話|オンライン|ウェブ|web|申込先|連絡先|방법|어떻게).{0,12}"
+    r"(?:予約|事前申込|예약)"
+)
+_UNSUPPORTED_ACCESS = re.compile(
+    r"車椅子|車いす|バリアフリー|段差|wheelchair|accessibility|휠체어"
+)
+_PART_SPLIT = re.compile(
+    r"[？?。！!、,，;；\n]|(?:それと|そして|また|あと|及び|ならびに|並びに)|"
+    r"(?:\s+と\s+|\s+and\s+)",
+    re.IGNORECASE,
+)
 _COLUMNS = (
     "start_date,end_date,hours,hours_ja,venue_name,venue_name_ja,address,address_ja,"
     "fee,fee_ja,is_free,official_url,reservation_required"
@@ -96,18 +115,39 @@ async def _classify(question: str) -> list[EventFact]:
     return _Topics.model_validate_json(result).fields
 
 
+def _question_parts(question: str) -> list[str]:
+    return [part.strip() for part in _PART_SPLIT.split(question.casefold()) if part.strip()]
+
+
 async def answer_event_question(db: Client, event_id: int, question: str) -> EventHelperResponse:
     row = await run_in_threadpool(_event_row, db, event_id)
     facts = _facts(row)
-    parts = [part.strip() for part in re.split(r"[？?。！!、,，;；\n]", question.casefold())]
-    topics = [
-        [field for field, terms in _TERMS.items() if any(term in part for term in terms)]
-        for part in parts
-        if part.strip()
-    ]
-    fields = [field for part_topics in topics for field in part_topics]
-    unresolved = any(not part_topics for part_topics in topics)
-    if not fields and len(topics) == 1 and get_settings().openai_api_key:
+    parts = _question_parts(question)
+    fields: list[EventFact] = []
+    unresolved = False
+    has_unsupported_topic = False
+    for part in parts:
+        mentions_reservation = bool(_RESERVATION_MENTION.search(part))
+        has_reservation_status = bool(_RESERVATION_STATUS.search(part))
+        unsupported_reservation = mentions_reservation and (
+            bool(_UNSUPPORTED_RESERVATION.search(part)) or not has_reservation_status
+        )
+        unsupported_topic = unsupported_reservation or bool(_UNSUPPORTED_ACCESS.search(part))
+        has_unsupported_topic |= unsupported_topic
+        part_topics = [
+            field
+            for field, terms in _TERMS.items()
+            if any(term in part for term in terms)
+            and (field != "reservation" or has_reservation_status)
+        ]
+        fields.extend(part_topics)
+        unresolved |= not part_topics or unsupported_topic
+    if (
+        not fields
+        and len(parts) == 1
+        and not has_unsupported_topic
+        and get_settings().openai_api_key
+    ):
         try:
             fields = await _classify(question)
             unresolved = not fields

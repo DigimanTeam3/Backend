@@ -124,3 +124,71 @@ def test_mixed_question_returns_known_fact_and_marks_unknown_part(helper):
     ).json()
     assert response["notInSource"]
     assert response["citations"] == [{"field": "fee", "value": "無料"}]
+
+
+def test_accessibility_question_keeps_fee_citation_and_marks_access_unknown(helper):
+    client, _, _ = helper
+    response = client.post(
+        PATH, json={"eventId": 25, "question": "無料で車椅子でも入れますか？"}
+    ).json()
+    assert response["notInSource"] is True
+    assert response["citations"] == [{"field": "fee", "value": "無料"}]
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["電話で予約できますか？", "予約方法を教えて", "予約の仕方は？", "予約について教えて"],
+)
+def test_reservation_method_is_not_answered_by_reservation_required(helper, question):
+    client, _, _ = helper
+    response = client.post(PATH, json={"eventId": 25, "question": question}).json()
+    assert response["notInSource"] is True
+    assert response["citations"] == []
+    assert "掲載情報では確認できない" in response["answer"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "無料で、予約方法は？",
+        "無料です。そして電話で予約できますか？",
+        "無料です。また予約方法を教えて",
+        "無料で予約の仕方と申込先を教えて",
+    ],
+)
+def test_known_fact_survives_unsupported_reservation_clause(helper, question):
+    client, _, _ = helper
+    response = client.post(PATH, json={"eventId": 25, "question": question}).json()
+    assert response["notInSource"] is True
+    assert response["citations"] == [{"field": "fee", "value": "無料"}]
+    assert response["answer"].startswith("参加費：無料\n")
+
+
+@pytest.mark.parametrize("question", ["予約は必要ですか？", "要予約ですか？"])
+def test_reservation_status_question_can_use_boolean_fact(helper, question):
+    client, _, query = helper
+    query.execute.return_value = SimpleNamespace(data=[{"reservation_required": True}])
+    response = client.post(PATH, json={"eventId": 25, "question": question}).json()
+    assert response["notInSource"] is False
+    assert response["citations"] == [{"field": "reservation", "value": "要予約"}]
+
+
+def test_reservation_status_and_unconfirmed_method_keep_status_citation(helper):
+    client, _, query = helper
+    query.execute.return_value = SimpleNamespace(data=[{"reservation_required": True}])
+    response = client.post(
+        PATH, json={"eventId": 25, "question": "予約は必要で電話でも予約できますか？"}
+    ).json()
+    assert response["notInSource"] is True
+    assert response["citations"] == [{"field": "reservation", "value": "要予約"}]
+
+
+def test_known_unsupported_accessibility_question_skips_model(helper, d6_env, monkeypatch):
+    d6_env("OPENAI_API_KEY", "test-only")
+    provider = AsyncMock(return_value='{"fields":["venue"]}')
+    monkeypatch.setattr(event_helper, "_structured_completion", provider)
+    client, _, _ = helper
+    response = client.post(PATH, json={"eventId": 25, "question": "車椅子でも入れますか？"}).json()
+    assert response["notInSource"] is True
+    assert response["citations"] == []
+    provider.assert_not_awaited()
