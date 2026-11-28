@@ -3016,7 +3016,17 @@ def test_concierge_fallback_answers_only_from_the_database(
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"state", "reply", "filters", "events", "suggestTicket"}
+    assert set(body) == {
+        "state",
+        "reply",
+        "filters",
+        "events",
+        "suggestTicket",
+        "kind",
+        "recommendations",
+        "suggestions",
+        "conditions",
+    }
     assert body["state"] in {"speaking", "not_found", "clarifying"}
     assert isinstance(body["reply"], str) and body["reply"]
     assert isinstance(body["suggestTicket"], bool)

@@ -30,6 +30,7 @@ from typing import Any, Literal
 
 from openai import APITimeoutError, AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
+from pydantic import TypeAdapter
 from starlette.concurrency import run_in_threadpool
 from supabase import Client
 
@@ -53,6 +54,7 @@ from app.schemas.concierge import (
     TranscribeResponse,
 )
 from app.schemas.event import EventSummary
+from app.schemas.reward import EventBrief
 from app.services.events import (
     MAX_BIGINT,
     MAX_DATE_YEAR,
@@ -1128,6 +1130,18 @@ SAVED_CONDITION_COLUMNS = (
 )
 NOTIFICATION_COLUMNS = "id,user_id,event_id,condition_id,channel,message_ja,sent_at"
 
+# Ticket chip labels, the frontend's own Japanese wording (S03 `ja.areas`, S16
+# `ja.concierge.conditions`). A stored value outside a table gets no chip.
+AREA_LABELS_JA = {
+    "jongno-jung": "鍾路・中区",
+    "mapo-seodaemun": "麻浦・西大門",
+    "yongsan-yeouido": "龍山・汝矣島",
+    "gangnam-songpa": "江南・松坡",
+}
+CATEGORY_LABELS_JA = {"festival": "祭り", "exhibition": "展示", "performance": "公演"}
+COMPANION_LABELS_JA = {"alone": "一人で", "together": "誰かと"}
+_OPTIONAL_DATE: TypeAdapter[date | None] = TypeAdapter(date | None)
+
 
 def _condition_not_found() -> AppError:
     return AppError(404, "CONDITION_NOT_FOUND", "Saved condition not found")
@@ -1150,32 +1164,135 @@ def _parse_id(value: str, not_found: Callable[[], AppError]) -> int:
     raise not_found()
 
 
-def _saved_condition(row: dict[str, Any]) -> SavedCondition:
-    keywords = row.get("keywords")
+def _month_day(value: date) -> str:
+    return f"{value.month}/{value.day}"
+
+
+def condition_labels(
+    date_from: date | None,
+    date_to: date | None,
+    area: str | None,
+    category: str | None,
+    companion: str | None,
+    keywords: list[str],
+) -> list[str]:
+    """Ticket chips from the stored condition only: dates, area, category, companion, keywords."""
+    labels: list[str] = []
+    # One stored date, or the same day twice, is a single day.
+    first, last = date_from or date_to, date_to or date_from
+    if first is not None and last is not None:
+        same_day = first == last
+        labels.append(_month_day(first) if same_day else f"{_month_day(first)}〜{_month_day(last)}")
+    for value, table in (
+        (area, AREA_LABELS_JA),
+        (category, CATEGORY_LABELS_JA),
+        (companion, COMPANION_LABELS_JA),
+    ):
+        if value is not None and value in table:
+            labels.append(table[value])
+    labels += [keyword for keyword in keywords if keyword]
+    return labels
+
+
+def _saved_condition(row: dict[str, Any], matched_ids: set[int]) -> SavedCondition:
+    raw_keywords = row.get("keywords")
+    keywords = (
+        [k for k in raw_keywords if isinstance(k, str)] if isinstance(raw_keywords, list) else []
+    )
+    label_ja = row.get("label_ja") or ""
+    # Parsed with the model's own date rule, so the chips match the dates the response carries.
+    date_from = _OPTIONAL_DATE.validate_python(row.get("date_from"))
+    date_to = _OPTIONAL_DATE.validate_python(row.get("date_to"))
+    area, category, companion = row.get("area"), row.get("category"), row.get("companion")
+    condition_id = int(row["id"])
     return SavedCondition(
-        id=int(row["id"]),
-        label_ja=row.get("label_ja") or "",
-        date_from=row.get("date_from"),
-        date_to=row.get("date_to"),
-        area=row.get("area"),
-        category=row.get("category"),
-        companion=row.get("companion"),
-        keywords=[k for k in keywords if isinstance(k, str)] if isinstance(keywords, list) else [],
+        id=condition_id,
+        label_ja=label_ja,
+        date_from=date_from,
+        date_to=date_to,
+        area=area,
+        category=category,
+        companion=companion,
+        keywords=keywords,
         notify_line=bool(row.get("notify_line", True)),
         created_at=to_kst_iso(row.get("created_at") or now_kst()) or "",
+        condition=label_ja,
+        labels=condition_labels(date_from, date_to, area, category, companion, keywords),
+        matched=condition_id in matched_ids,
     )
 
 
-def _notification(row: dict[str, Any]) -> Notification:
-    condition_id = row.get("condition_id")
-    return Notification(
-        id=int(row["id"]),
-        event_id=int(row["event_id"]),
-        condition_id=None if condition_id is None else int(condition_id),
-        channel=row.get("channel") or "line",
-        message_ja=row.get("message_ja") or "",
-        sent_at=to_kst_iso(row["sent_at"]) or "",
+def _matched_condition_ids(db: Client, user_id: int, condition_ids: list[int]) -> set[int]:
+    """Ids among `condition_ids` with at least one notification of this user; one query."""
+    if not condition_ids:
+        return set()
+    rows = (
+        db.table("notifications")
+        .select("condition_id")
+        .eq("user_id", user_id)
+        .in_("condition_id", condition_ids)
+        .execute()
+        .data
+        or []
     )
+    return {int(row["condition_id"]) for row in rows if row.get("condition_id") is not None}
+
+
+def _condition_labels_by_id(db: Client, user_id: int, condition_ids: list[int]) -> dict[int, str]:
+    """`label_ja` of each of this user's saved conditions among `condition_ids`; one query.
+
+    Scoped to the owner, so a label is never read from another user's condition.
+    """
+    if not condition_ids:
+        return {}
+    rows = (
+        db.table("saved_conditions")
+        .select("id,label_ja")
+        .eq("user_id", user_id)
+        .in_("id", condition_ids)
+        .execute()
+        .data
+        or []
+    )
+    return {int(row["id"]): row.get("label_ja") or "" for row in rows}
+
+
+def _event_briefs_by_id(db: Client, event_ids: list[int]) -> dict[int, EventBrief]:
+    """One `events` query; an id whose row is gone (concurrent delete) is absent."""
+    if not event_ids:
+        return {}
+    rows = db.table("events").select("*").in_("id", event_ids).execute().data or []
+    return {int(row["id"]): EventBrief.from_row(row) for row in rows}
+
+
+def _notifications(db: Client, user_id: int, rows: list[dict[str, Any]]) -> list[Notification]:
+    """Build one user's notifications with their event brief and condition label, batched."""
+    event_ids = list(dict.fromkeys(int(row["event_id"]) for row in rows))
+    condition_ids = list(
+        dict.fromkeys(
+            int(row["condition_id"]) for row in rows if row.get("condition_id") is not None
+        )
+    )
+    events = _event_briefs_by_id(db, event_ids)
+    labels = _condition_labels_by_id(db, user_id, condition_ids)
+    items = []
+    for row in rows:
+        condition_id = row.get("condition_id")
+        parsed_condition_id = None if condition_id is None else int(condition_id)
+        event_id = int(row["event_id"])
+        items.append(
+            Notification(
+                id=int(row["id"]),
+                event_id=event_id,
+                condition_id=parsed_condition_id,
+                channel=row.get("channel") or "line",
+                message_ja=row.get("message_ja") or "",
+                sent_at=to_kst_iso(row["sent_at"]) or "",
+                event=events.get(event_id),
+                condition=None if parsed_condition_id is None else labels.get(parsed_condition_id),
+            )
+        )
+    return items
 
 
 def list_saved_conditions(db: Client, user_id: int) -> SavedConditionListResponse:
@@ -1190,7 +1307,8 @@ def list_saved_conditions(db: Client, user_id: int) -> SavedConditionListRespons
         .data
         or []
     )
-    return SavedConditionListResponse(items=[_saved_condition(row) for row in rows])
+    matched = _matched_condition_ids(db, user_id, [int(row["id"]) for row in rows])
+    return SavedConditionListResponse(items=[_saved_condition(row, matched) for row in rows])
 
 
 def create_saved_condition(db: Client, user_id: int, body: SavedConditionCreate) -> SavedCondition:
@@ -1209,7 +1327,9 @@ def create_saved_condition(db: Client, user_id: int, body: SavedConditionCreate)
     stored = db.table("saved_conditions").insert(row).execute().data or []
     if not stored:
         raise RuntimeError("saved_conditions insert returned no row")
-    return _saved_condition({**row, **stored[0]})
+    created = {**row, **stored[0]}
+    matched = _matched_condition_ids(db, user_id, [int(created["id"])])
+    return _saved_condition(created, matched)
 
 
 def delete_saved_condition(db: Client, user_id: int, condition_id: str) -> None:
@@ -1241,7 +1361,7 @@ def list_notifications(db: Client, user_id: int) -> NotificationListResponse:
         .data
         or []
     )
-    return NotificationListResponse(items=[_notification(row) for row in rows])
+    return NotificationListResponse(items=_notifications(db, user_id, rows))
 
 
 def get_notification(db: Client, user_id: int, notification_id: str) -> Notification:
@@ -1258,4 +1378,5 @@ def get_notification(db: Client, user_id: int, notification_id: str) -> Notifica
         raise _notification_not_found()
     if int(rows[0]["user_id"]) != user_id:
         raise _forbidden()
-    return _notification(rows[0])
+    # The event and condition lookups run only after the ownership check.
+    return _notifications(db, user_id, rows[:1])[0]

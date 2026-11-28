@@ -164,6 +164,14 @@ _MESSAGES_OPENAPI = {
                                         "minLength": 1,
                                         "maxLength": 2000,
                                     },
+                                    "text": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 2000,
+                                        "description": (
+                                            "frontend alias of content, accepted in its place"
+                                        ),
+                                    },
                                 },
                             },
                         },

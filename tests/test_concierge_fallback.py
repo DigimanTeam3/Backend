@@ -58,12 +58,18 @@ SUMMARY_KEYS = {
     "venueNameJa", "lat", "lng", "imageUrl", "isFree", "companionCount",
 }  # fmt: skip
 FILTER_KEYS = {"dateFrom", "dateTo", "area", "category", "companion", "keywords"}
-RESPONSE_KEYS = {"state", "reply", "filters", "events", "suggestTicket"}
+RESPONSE_KEYS = {
+    "state", "reply", "filters", "events", "suggestTicket",
+    "kind", "recommendations", "suggestions", "conditions",
+}  # fmt: skip
 SAVED_CONDITION_KEYS = {
     "id", "labelJa", "dateFrom", "dateTo", "area", "category", "companion", "keywords",
-    "notifyLine", "createdAt",
+    "notifyLine", "createdAt", "condition", "labels", "matched",
 }  # fmt: skip
-NOTIFICATION_KEYS = {"id", "eventId", "conditionId", "channel", "messageJa", "sentAt"}
+NOTIFICATION_KEYS = {
+    "id", "eventId", "conditionId", "channel", "messageJa", "sentAt",
+    "event", "condition", "createdAt",
+}  # fmt: skip
 EXTRACTED_KEYS = {
     "dateFrom", "dateTo", "area", "category", "companion", "keywords", "missing",
     "clarifyingQuestionJa",
@@ -2083,9 +2089,15 @@ def test_create_saved_condition_with_full_body(client: TestClient, fake_db: _Fak
     assert response.status_code == 201, response.text
     item = response.json()
     _assert_condition_shape(item)
+    span = "〜".join(
+        f"{d.month}/{d.day}" for d in (date.fromisoformat(date_from), date.fromisoformat(date_to))
+    )
     assert {k: v for k, v in item.items() if k not in ("id", "createdAt")} == {
         **payload,
         "keywords": ["ジャズ", "コンサート"],
+        "condition": "週末の江南ジャズ",
+        "labels": [span, "江南・松坡", "公演", "一人で", "ジャズ", "コンサート"],
+        "matched": False,
     }
     stored = next(r for r in fake_db.tables["saved_conditions"] if r["id"] == item["id"])
     assert stored["user_id"] == USER_A
@@ -3295,3 +3307,866 @@ def test_duration_long_low_bitrate_webm_stream_past_the_element_budget_is_still_
     seconds = _duration(data)
     assert seconds is not None
     assert 16.0 < seconds <= 1300.0
+
+
+# ==========================================================================
+# Frontend compatibility keys (additive)
+#
+# The backend returns the keys the frontend reads BESIDE the existing ones (decided
+# 2026-11-28). Every expected value below comes from the spec (C1 to C4) and from the rows
+# seeded here or the replies the fake LLM is told to give.
+# ==========================================================================
+
+OLD_RESPONSE_ORDER = ["state", "reply", "filters", "events", "suggestTicket"]
+NEW_RESPONSE_KEYS = {"kind", "recommendations", "suggestions", "conditions"}
+KIND_BY_STATE = {"speaking": "answer", "clarifying": "clarify", "not_found": "notFound"}
+OLD_CONDITION_ORDER = [
+    "id", "labelJa", "dateFrom", "dateTo", "area", "category", "companion", "keywords",
+    "notifyLine", "createdAt",
+]  # fmt: skip
+NEW_CONDITION_KEYS = {"condition", "labels", "matched"}
+OLD_NOTIFICATION_ORDER = ["id", "eventId", "conditionId", "channel", "messageJa", "sentAt"]
+NEW_NOTIFICATION_KEYS = {"event", "condition", "createdAt"}
+BRIEF_KEYS = {
+    "id", "title", "titleJa", "venueName", "venueNameJa", "imageUrl", "startDate", "endDate",
+}  # fmt: skip
+
+
+def _assert_compat_message(body: dict[str, Any]) -> None:
+    """C1 invariants that hold on every response path."""
+    keys = list(body)
+    assert keys[:5] == OLD_RESPONSE_ORDER, "existing keys keep their order and come first"
+    assert len(keys) == 9 and set(keys[5:]) == NEW_RESPONSE_KEYS
+    assert body["kind"] == KIND_BY_STATE[body["state"]]
+    assert body["suggestions"] == []
+    assert len(body["recommendations"]) == len(body["events"])
+    for rec, item in zip(body["recommendations"], body["events"], strict=True):
+        assert set(item) == {"event", "reasonJa"}, "events entries gain no key"
+        assert set(rec) == {"event", "reason"}
+        assert rec["event"] == item["event"]
+        assert list(rec["event"]) == list(item["event"])
+        assert rec["reason"] == item["reasonJa"]
+    filters, conditions = body["filters"], body["conditions"]
+    assert set(filters) == FILTER_KEYS
+    assert set(conditions) == FILTER_KEYS
+    for key in FILTER_KEYS - {"companion"}:
+        assert conditions[key] == filters[key], key
+    assert filters["companion"] in (None, "alone", "together")
+    assert conditions["companion"] == {"together": "group"}.get(
+        filters["companion"], filters["companion"]
+    )
+
+
+# -- C1: LLM path ----------------------------------------------------------
+
+
+def test_compat_llm_speaking_with_together_shows_group(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(area="gangnam-songpa", category="performance", companion="together"),
+    )
+    _patch_seam(
+        monkeypatch,
+        "request_recommendation",
+        returns=_draft("江南の公演です。", {3: "ジャズ好きに。", 7: "ミュージカル好きに。"}),
+    )
+
+    response = _ask(client, "友達と江南の公演")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    _assert_speaking(body, GANGNAM_PERFORMANCE)
+    _assert_compat_message(body)
+    assert body["state"] == "speaking" and body["kind"] == "answer"
+    assert body["reply"] == "江南の公演です。"
+    assert body["suggestTicket"] is False
+    assert [item["reasonJa"] for item in body["events"]] == [
+        "ジャズ好きに。",
+        "ミュージカル好きに。",
+    ]
+    assert body["recommendations"] == [
+        {"event": body["events"][0]["event"], "reason": "ジャズ好きに。"},
+        {"event": body["events"][1]["event"], "reason": "ミュージカル好きに。"},
+    ]
+    assert [rec["event"]["id"] for rec in body["recommendations"]] == [3, 7]
+    assert body["filters"] == {
+        "dateFrom": None,
+        "dateTo": None,
+        "area": "gangnam-songpa",
+        "category": "performance",
+        "companion": "together",
+        "keywords": [],
+    }
+    assert body["conditions"] == {
+        "dateFrom": None,
+        "dateTo": None,
+        "area": "gangnam-songpa",
+        "category": "performance",
+        "companion": "group",
+        "keywords": [],
+    }
+    assert body["suggestions"] == []
+
+
+def test_compat_llm_speaking_alone_keeps_alone_and_dates(
+    client: TestClient, fake_db: _FakeSupabase, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    today = _today()
+    date_to = (today + timedelta(days=7)).isoformat()
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(
+            dateFrom=today.isoformat(), dateTo=date_to, companion="alone", keywords=[]
+        ),
+    )
+    _patch_seam(
+        monkeypatch,
+        "request_recommendation",
+        returns=_draft("どうぞ。", {1: "光の祭り。", 2: "新村で。", 4: "美術好きに。"}),
+    )
+
+    body = _ask(client, "一人で行けるイベント").json()
+
+    _assert_speaking(body, [1, 2, 4])
+    _assert_compat_message(body)
+    assert body["kind"] == "answer"
+    expected = {
+        "dateFrom": today.isoformat(),
+        "dateTo": date_to,
+        "area": None,
+        "category": None,
+        "companion": "alone",
+        "keywords": [],
+    }
+    assert body["filters"] == expected
+    assert body["conditions"] == expected
+    assert [(r["event"]["id"], r["reason"]) for r in body["recommendations"]] == [
+        (1, "光の祭り。"),
+        (2, "新村で。"),
+        (4, "美術好きに。"),
+    ]
+    # The event inside a recommendation is the EventSummary of the real row.
+    row = next(r for r in fake_db.tables["events"] if r["id"] == 1)
+    card = body["recommendations"][0]["event"]
+    assert set(card) == SUMMARY_KEYS
+    assert card["titleJa"] == "ソウルランタンフェスティバル"
+    assert card["startDate"] == to_kst_iso(row["start_date"])
+
+
+def test_compat_llm_clarifying(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(
+            companion="together", missing=["dateFrom"], clarifyingQuestionJa="いつ頃ですか？"
+        ),
+    )
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+
+    body = _ask(client, "友達とイベントに行きたい").json()
+
+    _assert_message_shape(body)
+    _assert_compat_message(body)
+    assert body["state"] == "clarifying"
+    assert body["kind"] == "clarify"
+    assert body["reply"] == "いつ頃ですか？"
+    assert body["events"] == [] and body["recommendations"] == []
+    assert body["suggestions"] == []
+    assert body["suggestTicket"] is False
+    assert body["filters"]["companion"] == "together"
+    assert body["conditions"] == {
+        "dateFrom": None,
+        "dateTo": None,
+        "area": None,
+        "category": None,
+        "companion": "group",
+        "keywords": [],
+    }
+
+
+def test_compat_llm_not_found(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(area="gangnam-songpa", keywords=["ドラゴン"]),
+    )
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+
+    body = _ask(client, "江南のドラゴン").json()
+
+    _assert_not_found(body)
+    _assert_compat_message(body)
+    assert body["kind"] == "notFound"
+    assert body["recommendations"] == [] and body["suggestions"] == []
+    assert body["conditions"] == {
+        "dateFrom": None,
+        "dateTo": None,
+        "area": "gangnam-songpa",
+        "category": None,
+        "companion": None,
+        "keywords": ["ドラゴン"],
+    }
+    assert body["conditions"] == body["filters"]
+
+
+# -- C1: keyword fallback ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "stored", "shown"),
+    [
+        pytest.param("友達と江南の公演ある？", "together", "group", id="together"),
+        pytest.param("一人で江南の公演ある？", "alone", "alone", id="alone"),
+        pytest.param("江南の公演ある？", None, None, id="no-companion"),
+    ],
+)
+def test_compat_fallback_speaking(
+    client: TestClient, no_network: list[Any], text: str, stored: str | None, shown: str | None
+) -> None:
+    body = _ask(client, text).json()
+
+    _assert_fallback_speaking(body, GANGNAM_PERFORMANCE)
+    _assert_compat_message(body)
+    assert body["kind"] == "answer"
+    assert [rec["event"]["id"] for rec in body["recommendations"]] == GANGNAM_PERFORMANCE
+    assert [rec["reason"] for rec in body["recommendations"]] == [
+        item["reasonJa"] for item in body["events"]
+    ]
+    assert body["filters"]["companion"] == stored
+    assert body["conditions"]["companion"] == shown
+    assert body["conditions"]["area"] == body["filters"]["area"] == "gangnam-songpa"
+    assert body["conditions"]["category"] == body["filters"]["category"] == "performance"
+    assert body["suggestions"] == []
+    assert no_network == []
+
+
+def test_compat_fallback_after_recommendation_failure_keeps_together(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(area="gangnam-songpa", category="performance", companion="together"),
+    )
+    _patch_seam(monkeypatch, "request_recommendation", raises=RuntimeError("bad json"))
+
+    body = _ask(client, "誰かと公演に行きたい").json()
+
+    _assert_fallback_speaking(body, GANGNAM_PERFORMANCE)
+    _assert_compat_message(body)
+    assert body["filters"]["companion"] == "together"
+    assert body["conditions"]["companion"] == "group"
+
+
+def test_compat_fallback_not_found(client: TestClient, fake_db: _FakeSupabase) -> None:
+    fake_db.tables["events"] = [r for r in fake_db.tables["events"] if r["id"] == 6]  # ended only
+    body = _ask(client, "友達と何かある？").json()
+
+    _assert_not_found(body)
+    _assert_compat_message(body)
+    assert body["kind"] == "notFound"
+    assert body["recommendations"] == []
+    assert body["suggestions"] == []
+    assert body["filters"]["companion"] == "together"
+    assert body["conditions"]["companion"] == "group"
+
+
+# -- C2: history[].text as an alias of content -------------------------------
+
+_LLM_EXTRACTION_JSON = json.dumps(
+    {
+        "dateFrom": None,
+        "dateTo": None,
+        "area": "gangnam-songpa",
+        "category": "performance",
+        "companion": None,
+        "keywords": [],
+        "missing": [],
+        "clarifyingQuestionJa": None,
+    }
+)
+_LLM_RECOMMENDATION_JSON = json.dumps({"reply": "どうぞ。", "items": []})
+
+
+@pytest.fixture
+def llm_messages(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Fake the one OpenAI call below the seams; records the exact messages it is sent."""
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_OPENAI_KEY)
+    get_settings.cache_clear()
+    sent: list[tuple[str, list[dict[str, Any]]]] = []
+
+    async def fake(messages: Any, schema_name: str, schema: Any) -> str:
+        sent.append((schema_name, json.loads(json.dumps(list(messages)))))
+        if schema_name == "extracted_conditions":
+            return _LLM_EXTRACTION_JSON
+        return _LLM_RECOMMENDATION_JSON
+
+    monkeypatch.setattr("app.services.concierge._structured_completion", fake)
+    return sent
+
+
+def _extraction_messages(sent: list[tuple[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
+    found = [messages for name, messages in sent if name == "extracted_conditions"]
+    assert len(found) == 1
+    return found[0]
+
+
+_TURNS = [("user", "イベントを探しています"), ("assistant", "どんなイベントがいいですか？")]
+
+
+def test_compat_history_text_alias_reaches_the_llm_like_content(
+    client: TestClient,
+    llm_messages: list[tuple[str, list[dict[str, Any]]]],
+    no_network: list[Any],
+) -> None:
+    with_content = _ask(client, "江南の公演", [{"role": r, "content": c} for r, c in _TURNS])
+    assert with_content.status_code == 200, with_content.text
+    content_messages = _extraction_messages(llm_messages)
+    llm_messages.clear()
+
+    with_text = _ask(client, "江南の公演", [{"role": r, "text": c} for r, c in _TURNS])
+
+    assert with_text.status_code == 200, with_text.text  # a 400 before the alias
+    text_messages = _extraction_messages(llm_messages)
+    assert text_messages == content_messages
+    assert text_messages[1:3] == [{"role": r, "content": c} for r, c in _TURNS]
+    assert text_messages[-1] == {"role": "user", "content": "江南の公演"}
+    assert with_text.json() == with_content.json()
+    assert with_text.json()["state"] == "speaking"
+    assert no_network == []
+
+
+def test_compat_history_text_alias_at_the_seam(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    extraction = _patch_seam(monkeypatch, "request_extraction", returns=_extracted())
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("どうぞ。", {}))
+    history = [{"role": "user", "text": "あ" * 2000}, {"role": "assistant", "text": "はい"}]
+
+    response = _ask(client, "何かある？", history)
+
+    assert response.status_code == 200, response.text
+    turns = extraction[0]["history"]
+    assert [(t.role, t.content) for t in turns] == [("user", "あ" * 2000), ("assistant", "はい")]
+
+
+def test_compat_history_content_wins_over_text(
+    client: TestClient, llm_messages: list[tuple[str, list[dict[str, Any]]]]
+) -> None:
+    history = [{"role": "user", "content": "本当の内容", "text": "無視される文"}]
+    response = _ask(client, "江南の公演", history)
+    assert response.status_code == 200, response.text
+    messages = _extraction_messages(llm_messages)
+    assert messages[1] == {"role": "user", "content": "本当の内容"}
+    assert "無視される文" not in json.dumps(messages, ensure_ascii=False)
+
+
+def test_compat_history_without_content_or_text_is_the_same_400(client: TestClient) -> None:
+    response = client.post(
+        "/api/concierge/messages", json={"text": "hi", "history": [{"role": "user"}]}
+    )
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": "VALIDATION_ERROR",
+        "message": "content: Field required",
+        "field": "content",
+        "detail": {
+            "errors": [
+                {
+                    "loc": ["body", "history", 0, "content"],
+                    "msg": "Field required",
+                    "type": "missing",
+                }
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        pytest.param({"role": "user", "text": ""}, id="empty-text"),
+        pytest.param({"role": "user", "text": "あ" * 2001}, id="long-text"),
+    ],
+)
+def test_compat_history_text_limits(client: TestClient, turn: dict[str, str]) -> None:
+    response = client.post("/api/concierge/messages", json={"text": "hi", "history": [turn]})
+    _assert_error(response, 400, "VALIDATION_ERROR")
+
+
+@pytest.mark.parametrize(
+    ("turn", "expected"),
+    [
+        pytest.param(
+            {"role": "user", "content": ""},
+            {
+                "code": "VALIDATION_ERROR",
+                "message": "content: String should have at least 1 character",
+                "field": "content",
+                "detail": {
+                    "errors": [
+                        {
+                            "loc": ["body", "history", 0, "content"],
+                            "msg": "String should have at least 1 character",
+                            "type": "string_too_short",
+                        }
+                    ]
+                },
+            },
+            id="empty-content",
+        ),
+        pytest.param(
+            {"role": "system", "content": "x"},
+            {
+                "code": "VALIDATION_ERROR",
+                "message": "role: Input should be 'user' or 'assistant'",
+                "field": "role",
+                "detail": {
+                    "errors": [
+                        {
+                            "loc": ["body", "history", 0, "role"],
+                            "msg": "Input should be 'user' or 'assistant'",
+                            "type": "literal_error",
+                        }
+                    ]
+                },
+            },
+            id="bad-role",
+        ),
+    ],
+)
+def test_compat_todays_invalid_history_bodies_are_unchanged(
+    client: TestClient, turn: dict[str, str], expected: dict[str, Any]
+) -> None:
+    response = client.post("/api/concierge/messages", json={"text": "hi", "history": [turn]})
+    assert response.status_code == 400
+    assert response.json() == expected
+
+
+def test_compat_request_conditions_key_is_ignored(
+    client: TestClient, no_network: list[Any]
+) -> None:
+    plain = _ask(client, "江南の公演ある？", [{"role": "user", "content": "こんにちは"}])
+    frontend = client.post(
+        "/api/concierge/messages",
+        json={
+            "text": "江南の公演ある？",
+            "history": [{"role": "user", "text": "こんにちは"}],
+            "conditions": {
+                "dateFrom": "2026-12-01",
+                "dateTo": "2026-12-02",
+                "area": "jongno-jung",
+                "category": "festival",
+                "companion": "group",
+                "keywords": ["ランタン"],
+            },
+        },
+    )
+    assert plain.status_code == 200, plain.text
+    assert frontend.status_code == 200, frontend.text
+    assert frontend.json() == plain.json()
+    assert frontend.json()["filters"]["area"] == "gangnam-songpa"
+
+
+def test_compat_todays_request_shape_still_works(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    extraction = _patch_seam(monkeypatch, "request_extraction", returns=_extracted())
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("どうぞ。", {1: "理由"}))
+    history = [{"role": "user", "content": "前の質問"}, {"role": "assistant", "content": "はい"}]
+    response = _ask(client, "何かある？", history)
+    assert response.status_code == 200, response.text
+    _assert_speaking(response.json(), [1, 2, 4])
+    _assert_compat_message(response.json())
+    assert [(t.role, t.content) for t in extraction[0]["history"]] == [
+        ("user", "前の質問"),
+        ("assistant", "はい"),
+    ]
+
+
+def test_compat_openapi_documents_text_on_a_history_item(app: FastAPI) -> None:
+    operation = app.openapi()["paths"]["/api/concierge/messages"]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    assert schema["required"] == ["text"]
+    assert schema["properties"]["text"] == {"type": "string", "minLength": 1, "maxLength": 500}
+    history = schema["properties"]["history"]
+    assert history["type"] == "array" and history["maxItems"] == 20
+    item = history["items"]
+    assert item["required"] == ["role", "content"]
+    assert item["properties"]["role"] == {"type": "string", "enum": ["user", "assistant"]}
+    assert item["properties"]["content"] == {"type": "string", "minLength": 1, "maxLength": 2000}
+    text = item["properties"]["text"]
+    assert text["type"] == "string"
+    assert "text" not in item["required"]
+
+
+# -- C3: saved conditions ----------------------------------------------------
+
+# Stored rows (USER_A unless said otherwise) and the labels C3 builds from them.
+_COMPAT_CONDITIONS: list[tuple[dict[str, Any], list[str]]] = [
+    (
+        _saved(
+            11, USER_A, "2026-11-23T00:00:00+00:00", label_ja="",
+            date_from="2026-11-28", date_to="2026-11-29", area="jongno-jung",
+            category="festival", companion="together", keywords=["ランタン", "夜"],
+        ),
+        ["11/28〜11/29", "鍾路・中区", "祭り", "誰かと", "ランタン", "夜"],
+    ),
+    (
+        _saved(
+            12, USER_A, "2026-11-24T00:00:00+00:00", label_ja="雨の日の展示",
+            date_from="2026-12-05", date_to="2026-12-05", area="mapo-seodaemun",
+            category="exhibition", companion="alone",
+        ),
+        ["12/5", "麻浦・西大門", "展示", "一人で"],
+    ),
+    (
+        _saved(
+            13, USER_A, "2026-11-25T00:00:00+00:00", label_ja="新年の公演",
+            date_from="2026-01-03", area="yongsan-yeouido", category="performance",
+        ),
+        ["1/3", "龍山・汝矣島", "公演"],
+    ),
+    (
+        _saved(
+            14, USER_A, "2026-11-26T00:00:00+00:00", label_ja="未知の値",
+            date_to="2026-12-10", area="shibuya", category="music", companion="family",
+            keywords=["ジャズ"],
+        ),
+        ["12/10", "ジャズ"],
+    ),
+    (
+        _saved(
+            15, USER_A, "2026-11-27T00:00:00+00:00", label_ja="江南", area="gangnam-songpa",
+            keywords=[],
+        ),
+        ["江南・松坡"],
+    ),
+]  # fmt: skip
+# The fixture's own USER_A rows: 1 stores nothing, 3 an area, 4 one keyword.
+_FIXTURE_LABELS = {1: [], 3: ["江南・松坡"], 4: ["ジャズ"]}
+_EXPECTED_LABELS = {row["id"]: labels for row, labels in _COMPAT_CONDITIONS} | _FIXTURE_LABELS
+# Conditions of USER_A that one of USER_A's notifications points at (see _seed_compat).
+_MATCHED_IDS = {3, 11, 12}
+
+
+def _seed_compat(fake_db: _FakeSupabase) -> None:
+    fake_db.tables["saved_conditions"] += [dict(row) for row, _ in _COMPAT_CONDITIONS]
+    by_id = {row["id"]: row for row in fake_db.tables["notifications"]}
+    by_id[1]["condition_id"] = 11  # its condition's label is ""
+    by_id[2]["condition_id"] = 3
+    # Notification 4 keeps condition_id null (its condition was deleted: ON DELETE SET NULL).
+    fake_db.tables["notifications"] += [
+        {**_notification(5, USER_A, 2, "2026-11-27T01:00:00+00:00"), "condition_id": 12},
+        # Another user's notification naming USER_A's condition 13: not "of this user".
+        {**_notification(6, USER_B, 2, "2026-11-27T02:00:00+00:00"), "condition_id": 13},
+    ]
+
+
+def _assert_compat_condition(item: dict[str, Any], row: dict[str, Any]) -> None:
+    """The existing ten keys keep their order, come first and carry the stored values."""
+    keys = list(item)
+    assert keys[:10] == OLD_CONDITION_ORDER
+    assert len(keys) == 13 and set(keys[10:]) == NEW_CONDITION_KEYS
+    assert item["id"] == row["id"]
+    assert item["labelJa"] == row["label_ja"]
+    assert item["dateFrom"] == row["date_from"]
+    assert item["dateTo"] == row["date_to"]
+    assert item["keywords"] == row["keywords"]
+    assert item["notifyLine"] == row["notify_line"]
+    assert item["createdAt"] == to_kst_iso(row["created_at"])
+    assert item["condition"] == row["label_ja"]
+    assert isinstance(item["matched"], bool)
+
+
+def test_compat_list_saved_conditions(client: TestClient, fake_db: _FakeSupabase) -> None:
+    _seed_compat(fake_db)
+    rows = {r["id"]: r for r in fake_db.tables["saved_conditions"] if r["user_id"] == USER_A}
+
+    response = client.get("/api/saved-conditions", headers=_bearer(USER_A))
+
+    assert response.status_code == 200, response.text
+    items = {item["id"]: item for item in response.json()["items"]}
+    assert set(items) == {1, 3, 4, 11, 12, 13, 14, 15}
+    for cid, item in items.items():
+        _assert_compat_condition(item, rows[cid])
+        assert item["labels"] == _EXPECTED_LABELS[cid], cid
+        assert item["matched"] is (cid in _MATCHED_IDS), cid
+
+    assert items[11]["labelJa"] == "" and items[11]["condition"] == ""
+    assert items[12]["labelJa"] == "雨の日の展示" and items[12]["condition"] == "雨の日の展示"
+    assert items[1]["condition"] == "条件 1"
+    # The stored companion values are unchanged; only the chip says 誰かと.
+    assert items[11]["companion"] == "together"
+    assert items[12]["companion"] == "alone"
+    assert items[1]["companion"] is None
+    assert items[15]["area"] == "gangnam-songpa"
+    # Values outside the label table are kept in their own keys, but give no chip.
+    assert items[14]["area"] == "shibuya"
+    assert items[14]["category"] == "music"
+    assert items[14]["companion"] == "family"
+    assert items[1]["labels"] == []
+    assert items[13]["matched"] is False  # only another user's notification names it
+    assert items[4]["matched"] is False
+
+
+def test_compat_list_saved_conditions_of_another_user(
+    client: TestClient, fake_db: _FakeSupabase
+) -> None:
+    _seed_compat(fake_db)
+    fake_db.tables["notifications"].append(
+        {**_notification(7, USER_B, 1, "2026-11-27T03:00:00+00:00"), "condition_id": 2}
+    )
+    items = client.get("/api/saved-conditions", headers=_bearer(USER_B)).json()["items"]
+    assert [item["id"] for item in items] == [2]
+    assert items[0]["matched"] is True
+    assert items[0]["condition"] == "条件 2"
+    assert items[0]["labels"] == []
+
+
+def test_compat_create_saved_condition_full_body(
+    client: TestClient, fake_db: _FakeSupabase
+) -> None:
+    payload = {
+        "labelJa": "友達と鍾路の祭り",
+        "dateFrom": "2026-12-01",
+        "dateTo": "2026-12-03",
+        "area": "jongno-jung",
+        "category": "festival",
+        "companion": "together",
+        "keywords": ["ランタン"],
+        "notifyLine": True,
+    }
+    fake_db.queries.clear()
+
+    response = client.post("/api/saved-conditions", json=payload, headers=_bearer(USER_A))
+
+    assert response.status_code == 201, response.text
+    item = response.json()
+    stored = next(r for r in fake_db.tables["saved_conditions"] if r["id"] == item["id"])
+    _assert_compat_condition(item, stored)
+    # matched comes from a real query of notifications, also in the POST response.
+    notification_queries = fake_db.queries_for("notifications")
+    assert notification_queries, "matched must come from a real query"
+    assert all(q["op"] == "select" for q in notification_queries)
+    assert {k: item[k] for k in OLD_CONDITION_ORDER if k not in ("id", "createdAt")} == payload
+    assert item["companion"] == "together"
+    assert stored["companion"] == "together"
+    assert item["condition"] == "友達と鍾路の祭り"
+    assert item["labels"] == ["12/1〜12/3", "鍾路・中区", "祭り", "誰かと", "ランタン"]
+    assert item["matched"] is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "labels"),
+    [
+        pytest.param({}, [], id="empty"),
+        pytest.param(
+            {"dateFrom": "2026-12-24", "dateTo": "2026-12-24", "companion": "alone"},
+            ["12/24", "一人で"],
+            id="same-day",
+        ),
+        pytest.param({"dateTo": "2027-02-07"}, ["2/7"], id="only-date-to"),
+        pytest.param(
+            {"labelJa": "公演", "dateFrom": "2026-12-09", "category": "performance"},
+            ["12/9", "公演"],
+            id="only-date-from",
+        ),
+        pytest.param(
+            {"area": "yongsan-yeouido", "category": "exhibition", "keywords": ["b", "a"]},
+            ["龍山・汝矣島", "展示", "b", "a"],
+            id="no-dates",
+        ),
+    ],
+)
+def test_compat_create_saved_condition_labels(
+    client: TestClient, fake_db: _FakeSupabase, payload: dict[str, Any], labels: list[str]
+) -> None:
+    response = client.post("/api/saved-conditions", json=payload, headers=_bearer(USER_A))
+    assert response.status_code == 201, response.text
+    item = response.json()
+    stored = next(r for r in fake_db.tables["saved_conditions"] if r["id"] == item["id"])
+    _assert_compat_condition(item, stored)
+    assert item["labels"] == labels
+    assert item["condition"] == payload.get("labelJa", "")
+    assert item["labelJa"] == payload.get("labelJa", "")
+    assert item["matched"] is False
+    listed = client.get("/api/saved-conditions", headers=_bearer(USER_A)).json()["items"]
+    again = next(i for i in listed if i["id"] == item["id"])
+    assert again == item
+
+
+# -- C4: notifications -------------------------------------------------------
+
+
+def _brief(fake_db: _FakeSupabase, event_id: int) -> dict[str, Any]:
+    """The EventBrief of the seeded events row, written out key by key."""
+    row = next(r for r in fake_db.tables["events"] if r["id"] == event_id)
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "titleJa": row["title_ja"],
+        "venueName": row["venue_name"],
+        "venueNameJa": row["venue_name_ja"],
+        "imageUrl": row["image_url"],
+        "startDate": to_kst_iso(row["start_date"]),
+        "endDate": to_kst_iso(row["end_date"]),
+    }
+
+
+def _assert_compat_notification(item: dict[str, Any], row: dict[str, Any]) -> None:
+    keys = list(item)
+    assert keys[:6] == OLD_NOTIFICATION_ORDER
+    assert len(keys) == 9 and set(keys[6:]) == NEW_NOTIFICATION_KEYS
+    assert item["id"] == row["id"]
+    assert item["eventId"] == row["event_id"]
+    assert item["conditionId"] == row["condition_id"]
+    assert item["channel"] == row["channel"]
+    assert item["messageJa"] == row["message_ja"]
+    assert item["sentAt"] == to_kst_iso(row["sent_at"])
+    assert item["createdAt"] == item["sentAt"]
+
+
+# notification id -> (event id, condition label) after _seed_compat, for USER_A.
+_NOTIFICATION_EXPECTED: dict[int, tuple[int, str | None]] = {
+    1: (1, ""),
+    2: (3, "条件 3"),
+    4: (4, None),
+    5: (2, "雨の日の展示"),
+}
+
+
+def test_compat_list_notifications(client: TestClient, fake_db: _FakeSupabase) -> None:
+    _seed_compat(fake_db)
+    rows = {r["id"]: r for r in fake_db.tables["notifications"]}
+
+    response = client.get("/api/notifications", headers=_bearer(USER_A))
+
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == [5, 4, 2, 1]
+    for item in items:
+        _assert_compat_notification(item, rows[item["id"]])
+        event_id, label = _NOTIFICATION_EXPECTED[item["id"]]
+        assert item["eventId"] == event_id
+        assert item["event"] == _brief(fake_db, event_id)
+        assert set(item["event"]) == BRIEF_KEYS
+        assert KST_ISO.match(item["event"]["startDate"])
+        assert KST_ISO.match(item["event"]["endDate"])
+        assert item["condition"] == label
+    by_id = {item["id"]: item for item in items}
+    assert by_id[1]["event"]["titleJa"] == "ソウルランタンフェスティバル"
+    assert by_id[1]["event"]["venueNameJa"] == "清渓川"
+    assert by_id[1]["event"]["imageUrl"] == "https://img.example.test/1.jpg"
+    assert by_id[2]["event"]["title"] == "강남 재즈 콘서트"
+    assert by_id[5]["event"]["title"] == "KOREC 신촌 데모 페스티벌"
+    assert by_id[5]["event"]["titleJa"] is None
+    assert by_id[4]["conditionId"] is None and by_id[4]["condition"] is None
+    assert by_id[1]["conditionId"] == 11 and by_id[1]["condition"] == ""
+    assert by_id[2]["createdAt"] == to_kst_iso("2026-11-25T01:00:00+00:00")
+
+    other = client.get("/api/notifications", headers=_bearer(USER_B)).json()["items"]
+    assert [item["id"] for item in other] == [6, 3]
+    # Notification 6 names USER_A's condition 13: a label is read only from the caller's
+    # own conditions, so USER_B does not see "新年の公演".
+    assert other[0]["conditionId"] == 13 and other[0]["condition"] is None
+    assert other[0]["event"] == _brief(fake_db, 2)
+    assert other[1]["condition"] is None
+    assert other[1]["event"] == _brief(fake_db, 2)
+
+
+@pytest.mark.parametrize("notification_id", [1, 2, 4, 5])
+def test_compat_get_notification(
+    client: TestClient, fake_db: _FakeSupabase, notification_id: int
+) -> None:
+    _seed_compat(fake_db)
+    row = next(r for r in fake_db.tables["notifications"] if r["id"] == notification_id)
+
+    response = client.get(f"/api/notifications/{notification_id}", headers=_bearer(USER_A))
+
+    assert response.status_code == 200, response.text
+    item = response.json()
+    _assert_compat_notification(item, row)
+    event_id, label = _NOTIFICATION_EXPECTED[notification_id]
+    assert item["event"] == _brief(fake_db, event_id)
+    assert item["condition"] == label
+
+
+def test_compat_notification_after_its_condition_is_deleted(
+    client: TestClient, fake_db: _FakeSupabase
+) -> None:
+    _seed_compat(fake_db)
+    deleted = client.delete("/api/saved-conditions/12", headers=_bearer(USER_A))
+    assert deleted.status_code == 204
+    # The fake has no foreign keys: apply ON DELETE SET NULL the way Postgres would.
+    for row in fake_db.tables["notifications"]:
+        if row["condition_id"] == 12:
+            row["condition_id"] = None
+
+    item = client.get("/api/notifications/5", headers=_bearer(USER_A)).json()
+    assert item["conditionId"] is None
+    assert item["condition"] is None
+    assert item["event"] == _brief(fake_db, 2)
+
+
+def test_compat_notification_whose_condition_row_is_missing(
+    client: TestClient, fake_db: _FakeSupabase
+) -> None:
+    _seed_compat(fake_db)
+    # condition_id still set but the saved_conditions row is gone (concurrent delete).
+    fake_db.tables["saved_conditions"] = [
+        r for r in fake_db.tables["saved_conditions"] if r["id"] != 12
+    ]
+    item = client.get("/api/notifications/5", headers=_bearer(USER_A)).json()
+    assert item["conditionId"] == 12
+    assert item["condition"] is None
+    listed = client.get("/api/notifications", headers=_bearer(USER_A)).json()["items"]
+    assert next(i for i in listed if i["id"] == 5)["condition"] is None
+
+
+def test_compat_notification_whose_event_row_is_gone(
+    client: TestClient, fake_db: _FakeSupabase
+) -> None:
+    _seed_compat(fake_db)
+    # The FK cascades, so this is the concurrent-delete edge: the notification row stays.
+    fake_db.tables["events"] = [r for r in fake_db.tables["events"] if r["id"] != 3]
+
+    item = client.get("/api/notifications/2", headers=_bearer(USER_A)).json()
+    assert item["eventId"] == 3
+    assert item["event"] is None
+    assert item["condition"] == "条件 3"
+
+    listed = client.get("/api/notifications", headers=_bearer(USER_A)).json()["items"]
+    assert [i["id"] for i in listed] == [5, 4, 2, 1], "the notification is never dropped"
+    by_id = {i["id"]: i for i in listed}
+    assert by_id[2]["event"] is None
+    assert by_id[4]["event"] == _brief(fake_db, 4)
+
+
+def test_compat_notification_errors_are_unchanged_and_checked_first(
+    client: TestClient, fake_db: _FakeSupabase
+) -> None:
+    _seed_compat(fake_db)
+    fake_db.queries.clear()
+
+    forbidden = client.get("/api/notifications/3", headers=_bearer(USER_A))
+    assert forbidden.status_code == 403
+    assert forbidden.json() == {
+        "code": "FORBIDDEN",
+        "message": "This resource belongs to another user",
+    }
+    missing = client.get("/api/notifications/999999", headers=_bearer(USER_A))
+    assert missing.status_code == 404
+    assert missing.json() == {"code": "NOTIFICATION_NOT_FOUND", "message": "Notification not found"}
+
+    # The extra lookups run only after the ownership check has passed.
+    assert fake_db.queries_for("events") == []
+    assert fake_db.queries_for("saved_conditions") == []
