@@ -1751,8 +1751,8 @@ def test_messages_weekend_free_exhibition_question_is_answered(
     monkeypatch: pytest.MonkeyPatch,
     openai_key: None,
 ) -> None:
-    """The live 21:13 case: 無料 is the free filter, not a keyword, and the Korean
-    translation the model added (전시회) is not shown to a Japanese user."""
+    """The live 21:13 case: 無料 is the free filter, and 전시회 only restates the chosen
+    category, so the search succeeds as asked and the reply is a plain positive one."""
     _set_paid(fake_db, 8)  # a paid exhibition in the same window must not be offered
     date_from = (_today() + timedelta(days=1)).isoformat()
     date_to = (_today() + timedelta(days=3)).isoformat()
@@ -1763,7 +1763,11 @@ def test_messages_weekend_free_exhibition_question_is_answered(
             dateFrom=date_from, dateTo=date_to, category="exhibition", keywords=["無料", "전시회"]
         ),
     )
-    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("x", {}))
+    recommendation = _patch_seam(
+        monkeypatch,
+        "request_recommendation",
+        returns=_draft("今週末は無料の展示があります。", {4: "無料で見られます"}),
+    )
 
     body = _ask(client, "今週末、無料で行ける展示はありますか").json()
 
@@ -1777,13 +1781,62 @@ def test_messages_weekend_free_exhibition_question_is_answered(
         "companion": None,
         "keywords": [],
     }
-    start, end = _today() + timedelta(days=1), _today() + timedelta(days=3)
-    assert body["reply"] == (
-        "キーワードに一致するイベントは見つかりませんでした。"
-        f"代わりに、{start.month}/{start.day}〜{end.month}/{end.day}・展示・無料の条件に合う"
-        "イベントをご紹介します。"
+    assert body["reply"] == "今週末は無料の展示があります。"
+    assert "見つかりません" not in body["reply"]
+    assert len(recommendation) == 1 and recommendation[0]["filters"].keywords == []
+
+
+@pytest.mark.parametrize(
+    ("category", "keywords", "expected_ids"),
+    [
+        ("festival", ["フェスティバル", "축제", "Festival", "イベント"], [1, 2]),
+        ("exhibition", ["展示会", "展覧会", "전시", "exhibition", "행사"], [4, 8]),
+        ("performance", ["公演", "공연", "Performance", "event", "行事"], [3, 5, 7]),
+    ],
+)
+def test_messages_keywords_that_restate_the_category_are_dropped(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_key: None,
+    category: str,
+    keywords: list[str],
+    expected_ids: list[int],
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(category=category, keywords=keywords),
     )
-    assert "無料」" not in body["reply"] and "전시회" not in body["reply"]
+    recommendation = _patch_seam(
+        monkeypatch, "request_recommendation", returns=_draft("どうぞ。", {})
+    )
+    body = _ask(client, "おすすめは？").json()
+    _assert_speaking(body, expected_ids)
+    assert body["filters"]["keywords"] == []
+    assert body["reply"] == "どうぞ。"
+    assert len(recommendation) == 1  # nothing was relaxed
+
+
+def test_messages_a_keyword_that_adds_something_is_kept(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, openai_key: None
+) -> None:
+    _patch_seam(
+        monkeypatch,
+        "request_extraction",
+        returns=_extracted(category="festival", keywords=["ランタン", "등불", "祭り", "イベント"]),
+    )
+    _patch_seam(monkeypatch, "request_recommendation", returns=_draft("ランタンです。", {}))
+    body = _ask(client, "ランタン祭りのイベント").json()
+    _assert_speaking(body, [1])
+    assert body["filters"]["keywords"] == ["ランタン", "등불"]
+    assert body["reply"] == "ランタンです。"
+
+
+def test_restating_keywords_are_kept_without_a_category() -> None:
+    svc = _svc()
+    assert svc.drop_redundant_keywords(["전시회", "イベント"], None) == ["전시회"]
+    assert svc.drop_redundant_keywords(["전시회"], "festival") == ["전시회"]
+    assert svc.drop_redundant_keywords(["전시회", "美術館"], "exhibition") == ["美術館"]
 
 
 def test_messages_free_plus_a_real_keyword_on_the_llm_path(

@@ -952,6 +952,28 @@ def split_free_keywords(keywords: list[str]) -> tuple[bool, list[str]]:
     return found, rest
 
 
+# Keywords that only restate the chosen category, and generic words for "an event". They
+# add nothing to the category filter but would make the search miss (no title holds them),
+# so they are dropped before searching. Compared after casefold, whole keyword only.
+_CATEGORY_RESTATEMENTS: dict[str, frozenset[str]] = {
+    "festival": frozenset(
+        _words("祭り お祭り まつり 祭 フェスティバル フェス 축제 페스티벌 festival fest")
+    ),
+    "exhibition": frozenset(
+        _words("展示 展示会 展覧会 전시 전시회 exhibition exhibitions exhibit")
+    ),
+    "performance": frozenset(_words("公演 パフォーマンス 공연 퍼포먼스 performance performances")),
+}
+_GENERIC_EVENT_WORDS = frozenset(_words("イベント 行事 催し 催し物 이벤트 행사 event events"))
+
+
+def drop_redundant_keywords(keywords: list[str], category: str | None) -> list[str]:
+    """`keywords` without generic event words and, when a category is chosen, without the
+    words that only name that category. A keyword that adds something is kept."""
+    redundant = _GENERIC_EVENT_WORDS | _CATEGORY_RESTATEMENTS.get(category or "", frozenset())
+    return [keyword for keyword in keywords if keyword.casefold() not in redundant]
+
+
 _HANGUL_RE = re.compile(r"[가-힣ᄀ-ᇿ㄰-㆏]")
 _KANA_RE = re.compile(r"[ぁ-ゖァ-ヺー]")
 
@@ -1188,8 +1210,9 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
         # A free word is the free filter, never a keyword (the model may add it, or its
         # Korean translation, to the keywords).
         free_in_keywords, keywords = split_free_keywords(filters.keywords)
-        if free_in_keywords:
-            free_only = True
+        free_only = free_only or free_in_keywords
+        keywords = drop_redundant_keywords(keywords, filters.category)
+        if keywords != filters.keywords:
             filters = filters.model_copy(update={"keywords": keywords})
         missing = [item for item in extracted.missing if isinstance(item, str) and item.strip()]
         if missing and _assistant_turns(history) < MAX_CLARIFYING_TURNS:
@@ -1208,6 +1231,9 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     used_llm = filters is not None
     if filters is None:
         filters = fallback_filters(text, today)
+        keywords = drop_redundant_keywords(filters.keywords, filters.category)
+        if keywords != filters.keywords:
+            filters = filters.model_copy(update={"keywords": keywords})
 
     events = await run_in_threadpool(
         find_events, db, filters, today, relax_keywords=not used_llm, free_only=free_only
