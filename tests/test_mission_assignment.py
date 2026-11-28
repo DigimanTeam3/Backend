@@ -538,3 +538,198 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         assert settings.decision_timeout_seconds == 60
     finally:
         get_settings.cache_clear()
+
+
+# ---- hardening (review of 968dec9) ----------------------------------------------------
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(
+            lambda d: [
+                m.__setitem__("fits", ["exhibition"])
+                for m in d["missions"]
+                if m["verification_method"] == "text"
+            ],
+            id="performance-has-no-text-candidate",
+        ),
+        pytest.param(
+            lambda d: [
+                m.__setitem__("fits", ["exhibition"])
+                for m in d["missions"]
+                if m["key"] in ("m1", "m8")
+            ],
+            id="other-kind-has-no-photo-candidate",
+        ),
+    ],
+)
+def test_a_catalog_with_a_kind_lacking_a_method_is_refused(
+    tmp_path: Path, change: Callable[[dict[str, Any]], None]
+) -> None:
+    with pytest.raises(ma.CatalogError, match="no .* candidate"):
+        ma.load_catalog(_broken(tmp_path / "catalog.json", change))
+
+
+class _Sequenced:
+    """Fails or answers per request, in order: True = answer, False = time out."""
+
+    def __init__(self, plan: list[bool]) -> None:
+        self.plan = list(plan)
+        self.calls = 0
+        self.ok = FakeDecisions()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        if not self.plan.pop(0):
+            raise httpx.ReadTimeout("no answer")
+        return self.ok(request)
+
+    def decider(self) -> ma.Decider:
+        client = httpx.Client(transport=httpx.MockTransport(self))
+        return ma.make_decider(BASE_URL, MODEL, timeout=5.0, client=client)
+
+
+def test_three_consecutive_failures_stop_the_model_for_the_rest_of_the_run(
+    db: _CountingDb,
+) -> None:
+    for n in range(6):
+        _event(db, n)
+    fake = _Sequenced([True, False, False, False, True, True])
+    result = ma.assign_missions(db, ma.load_catalog(), fake.decider())
+    assert fake.calls == 4  # one answer, three failures, then no more requests
+    assert result.model_stopped is True
+    chosen = [(a.photo.chosen_by, a.text.chosen_by) for a in result.assignments]
+    assert chosen == [("model", "model")] + [("rule", "rule")] * 5
+    assert (result.counts.by_model, result.counts.by_rule) == (2, 10)
+    assert len(db.rows("missions")) == 12
+
+
+def test_a_success_resets_the_failure_count(db: _CountingDb) -> None:
+    for n in range(7):
+        _event(db, n)
+    fake = _Sequenced([False, False, True, False, False, True, False])
+    result = ma.assign_missions(db, ma.load_catalog(), fake.decider(), dry_run=True)
+    assert fake.calls == 7 and result.model_stopped is False
+    assert result.counts.by_model == 4
+
+
+def test_the_summary_output_says_the_model_was_stopped(
+    hermetic: _CountingDb, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for n in range(5):
+        _event(hermetic, n)
+    _use_fake(monkeypatch, FakeDecisions(raise_exc=httpx.ReadTimeout("no answer")))
+    assert assign_missions.main(["--dry-run"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[-2] == (
+        "decision model: stopped after 3 consecutive failures; the rule answered the rest"
+    )
+    assert lines[-1].endswith("by_model=0 by_rule=10 dry_run=true")
+
+
+def _raw_decider(answers: list[Any]) -> ma.Decider:
+    # json.dumps writes NaN and Infinity literals, as a non-strict server could
+    content = json.dumps({"model": MODEL, "answers": answers}).encode()
+    headers = {"content-type": "application/json"}
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, content=content, headers=headers)
+        )
+    )
+    return ma.make_decider(BASE_URL, MODEL, timeout=5.0, client=client)
+
+
+_EXHIBITION = {"id": 1, "category": "exhibition", "title": "t"}
+
+
+@pytest.mark.parametrize(
+    "photo",
+    [
+        pytest.param({"type": "choice", "name": "photo", "choice": ["m3"]}, id="choice-list"),
+        pytest.param({"type": "choice", "name": "photo", "choice": {"x": 1}}, id="choice-object"),
+        pytest.param({"type": "choice", "name": "photo", "choice": 8}, id="choice-number"),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9})
+            | {"probabilities": [{"value": "m8", "probability": None}]},
+            id="probability-null",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9})
+            | {"probabilities": [{"value": "m8", "probability": "0.9"}]},
+            id="probability-string",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9})
+            | {"probabilities": [{"value": "m8", "probability": float("nan")}]},
+            id="probability-nan",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9})
+            | {"probabilities": [{"value": "m8", "probability": float("inf")}]},
+            id="probability-inf",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9})
+            | {"probabilities": [{"value": "m8", "probability": True}]},
+            id="probability-bool",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9}) | {"probabilities": {"m8": 0.9}},
+            id="probabilities-object",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9}) | {"probabilities": ["m8"]},
+            id="probability-item-not-object",
+        ),
+        pytest.param(
+            _answer("photo", "m8", {"m8": 0.9}) | {"confidence": "high"},
+            id="confidence-string",
+        ),
+        pytest.param("photo", id="answer-not-object"),
+    ],
+)
+def test_strange_answer_shapes_end_in_the_rule(photo: Any) -> None:
+    text = _answer("text", "m9", {"m2": 0.1, "m6": 0.1, "m9": 0.7, "m10": 0.1})
+    assigned = ma.choose(ma.load_catalog(), _EXHIBITION, _raw_decider([photo, text]))
+    assert (assigned.photo.key, assigned.photo.chosen_by) == ("m3", "rule")
+    assert (assigned.text.key, assigned.text.chosen_by) == ("m9", "model")
+    assert assigned.request_failed is False  # an odd answer is not a failed request
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"answers": "m3"}, id="answers-string"),
+        pytest.param({"answers": [None, 3]}, id="answers-not-objects"),
+        pytest.param(["m3"], id="body-list"),
+    ],
+)
+def test_strange_response_bodies_end_in_the_rule(body: Any) -> None:
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+    decider = ma.make_decider(BASE_URL, MODEL, timeout=5.0, client=client)
+    assigned = ma.choose(ma.load_catalog(), _EXHIBITION, decider)
+    assert (assigned.photo.chosen_by, assigned.text.chosen_by) == ("rule", "rule")
+
+
+def test_reads_do_not_depend_on_the_server_row_cap(db: _CountingDb) -> None:
+    from tests.test_rpc_idempotency import _Response
+
+    class CappedSupabase(_CountingDb):
+        """A server whose row cap (2) is far below PAGE_SIZE (1000)."""
+
+        def _execute(self, query: Any) -> Any:
+            response = super()._execute(query)
+            if query._verb == "select" and isinstance(response.data, list):
+                return _Response(response.data[:2], response.count)
+            return response
+
+    capped = CappedSupabase()
+    ids = [_event(capped, n)["id"] for n in range(7)]
+    for event_id in ids[:5]:  # 10 mission rows, five capped pages
+        _mission(capped, event_id, 1)
+        _mission(capped, event_id, 2, verification_method="text")
+    assert ma.PAGE_SIZE == 1000
+    result = ma.assign_missions(capped, ma.load_catalog(), FakeDecisions().decider())
+    assert (result.counts.seen, result.counts.skipped) == (7, 5)
+    assert [a.event_id for a in result.assignments] == ids[5:]
+    again = ma.assign_missions(capped, ma.load_catalog(), FakeDecisions().decider())
+    assert again.counts.assigned == 0 and again.counts.skipped == 7

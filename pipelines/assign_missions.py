@@ -109,6 +109,11 @@ def _run(args: argparse.Namespace) -> int:
         )
     for key, count in run.per_key.items():
         print(f"{key}={count}")
+    if run.model_stopped:
+        print(
+            f"decision model: stopped after {mission_assignment.MAX_DECISION_FAILURES} "
+            "consecutive failures; the rule answered the rest"
+        )
     label = "mission assignment (dry run)" if args.dry_run else "mission assignment"
     print(f"{label}: {run.counts.summary(args.dry_run)}")
     return EXIT_OK
