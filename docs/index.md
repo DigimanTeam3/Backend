@@ -22,3 +22,14 @@ DigiMan helps Japanese residents in Seoul find local events, meet companions, an
 4. Use the [frontend contract issue](https://github.com/DigimanTeam3/Backend/issues/3) for cross-repository integration.
 
 Demo readiness depends on verifying a guest session, event check-in, mission submission, and experience card retrieval against the integrated deployment. Verify LINE OAuth callbacks on the deployed frontend. Saved conditions and notification reads are implemented. Automatic LINE delivery and chat creation need separate implementation and verification.
+
+## Selected-event helper
+
+`POST /api/concierge/helper` accepts `{"eventId": 25, "question": "どこで開催されますか？"}`.
+It returns `eventId`, a Japanese `answer`, and `citations` containing event fact
+keys and their stored values. `notInSource` is true when a requested fact cannot
+be confirmed. Topics include dates, hours, venue, fee, official URL, and required
+reservation. The helper shares the search message rate limit and adds a 4 KiB
+request limit. The optional model receives only the question to select topics.
+The server renders answers from event facts, and common questions also work
+with no configured provider. No external URL is fetched.

@@ -110,7 +110,11 @@ SPEC_TIER2: tuple[tuple[str, str, str], ...] = (
 )
 
 # D1 brief: liveness and DB readiness, not part of the frontend contract.
-BACKEND_EXTRAS = frozenset({("GET", "/api/health"), ("GET", "/api/health/db")})
+BACKEND_EXTRAS = frozenset({
+    ("GET", "/api/health"),
+    ("GET", "/api/health/db"),
+    ("POST", "/api/concierge/helper"),  # Selected-event assistant extension
+})
 
 
 def _loose(path: str) -> str:
