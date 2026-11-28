@@ -8,7 +8,8 @@ Steps, each reporting its counts:
    (`source='seoul_culture'`)
 3. when `SEOUL_OPEN_API_KEY` is set: the Seoul OA-2269 reservation feed
    (`source='seoul_reservation'`)
-4. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
+4. the popup-map-kr pop-up store feed, no key (`source='popup_map_kr'`)
+5. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
    of every ingested source that have none
 
 Every step has a `--skip-*` flag, and `--dry-run` writes nothing in any of them.
@@ -27,7 +28,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.time import KST, now_kst
 from app.db.supabase import get_supabase
-from pipelines import seoul_ingest, seoul_reservation_ingest
+from pipelines import popup_ingest, seoul_ingest, seoul_reservation_ingest
 from pipelines.seoul_ingest import TRANSLATE_DEFAULT_LIMIT, SeoulApiError
 
 DEMO_SOURCE = "seed"
@@ -111,6 +112,7 @@ DEMO_MISSIONS: list[dict[str, Any]] = [
 TRANSLATE_SOURCES: tuple[str, ...] = (
     seoul_ingest.SOURCE,
     seoul_reservation_ingest.SOURCE,
+    popup_ingest.SOURCE,
 )
 
 EXIT_OK = 0
@@ -213,7 +215,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Seed the KOREC Shinchon demo event and its two missions, then ingest Seoul "
             "cultural events and Seoul reservation programmes (when SEOUL_OPEN_API_KEY is "
-            "set) and add Japanese titles (when OPENAI_API_KEY is set). Safe to run again."
+            "set) and pop-up stores, and add Japanese titles (when OPENAI_API_KEY is set). "
+            "Safe to run again."
         ),
     )
     parser.add_argument(
@@ -223,6 +226,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--skip-reservation",
         action="store_true",
         help="do not fetch the Seoul OA-2269 reservation feed",
+    )
+    parser.add_argument(
+        "--skip-popup", action="store_true", help="do not fetch the popup-map-kr feed"
     )
     parser.add_argument(
         "--skip-translate", action="store_true", help="do not translate titles to Japanese"
@@ -308,11 +314,28 @@ def _ingest_reservation(client: Any, settings: Settings, args: argparse.Namespac
     )
 
 
+def _ingest_popup(client: Any, args: argparse.Namespace) -> None:
+    records = popup_ingest.fetch_records()
+    if args.max_rows is not None:
+        records = records[: args.max_rows]
+    events, stats = popup_ingest.transform_records(records, include_ended=args.include_ended)
+    summary = popup_ingest.format_stats(stats)
+    if args.dry_run:
+        unique = len(seoul_ingest.dedupe_events(events))
+        print(f"popup ingest (dry run): {summary} would_write={unique}")
+        return
+    counts = seoul_ingest.upsert_events(client, events)
+    print(
+        f"popup ingest: {summary} duplicates={counts['duplicates']} "
+        f"inserted={counts['inserted']} updated={counts['updated']}"
+    )
+
+
 def _step(name: str, action: Any, settings: Settings) -> bool:
     """Run one ingest step. Returns False, after one error line, when it failed."""
     try:
         action()
-    except SeoulApiError as exc:
+    except (SeoulApiError, popup_ingest.PopupApiError) as exc:
         _error(f"{name} failed: {seoul_ingest.redact(str(exc), *_secrets(settings))}")
         return False
     except Exception as exc:
@@ -374,7 +397,13 @@ def _run(args: argparse.Namespace) -> int:
     ):
         exit_code = EXIT_FAILED
 
-    # 4. Japanese titles. This step never fails the run.
+    # 4. popup-map-kr pop-up stores (no key).
+    if args.skip_popup:
+        print("popup ingest: skipped (--skip-popup)")
+    elif not _step("popup ingest", lambda: _ingest_popup(client, args), settings):
+        exit_code = EXIT_FAILED
+
+    # 5. Japanese titles. This step never fails the run.
     if args.skip_translate or args.translate_limit == 0:
         print("ja translation: skipped")
     elif not settings.openai_api_key:

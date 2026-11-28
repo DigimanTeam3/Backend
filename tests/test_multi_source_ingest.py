@@ -15,10 +15,11 @@ import pytest
 
 from app.core.config import get_settings
 from app.core.time import KST
-from pipelines import run_seed, seoul_ingest, seoul_reservation_ingest
+from pipelines import popup_ingest, run_seed, seoul_ingest, seoul_reservation_ingest
 from tests.test_rpc_idempotency import _FakeSupabase
 
 NOW = datetime(2026, 11, 28, 15, 0, tzinfo=KST)
+_CLIENT_INIT = httpx.Client.__init__
 FAKE_SEOUL_KEY = "d7-fake-seoul-key-0123456789abcdef"
 
 # Settings that would reach a real service. The worktree `.env` is read even after
@@ -220,6 +221,10 @@ def _seoul_transport(
     def handler(request: httpx.Request) -> httpx.Response:
         if seen is not None:
             seen.append(str(request.url))
+        if request.url.host == "shynewsky.github.io":
+            return httpx.Response(200, json=pages.get("popup", _popup_payload([])))
+        if request.url.host != "openapi.seoul.go.kr":
+            raise httpx.ConnectError("network access is blocked in this test", request=request)
         service = request.url.path.split("/")[3]
         return httpx.Response(200, json=pages[service], request=request)
 
@@ -277,17 +282,149 @@ def test_reservation_upsert_twice_inserts_nothing_the_second_time(db: _FakeSupab
 
 
 # --------------------------------------------------------------------------
+# popup-map-kr
+# --------------------------------------------------------------------------
+
+
+def _popup_record(**overrides: Any) -> dict[str, Any]:
+    """A live popup-map-kr record (2026-11-22 build), shape unchanged."""
+    record = {
+        "id": "popply-6551",
+        "title": "상수리나무 아래 X 잊혀진 들판 팝업",
+        "brandName": "상수리나무 아래",
+        "category": "전시·체험",
+        "region": "서울",
+        "venue": {
+            "name": "더현대 서울 5층 에픽서울",
+            "address": "서울 영등포구 여의대로 108",
+            "latitude": 37.5266691,
+            "longitude": 126.9271941,
+        },
+        "period": {"start": "2026-11-19", "end": "2026-12-03"},
+        "verificationStatus": "auto_parsed",
+        "confidence": 0.82,
+        "imageUrl": "https://d8nffddmkwqeq.cloudfront.net/store/983918fa%2C3ef1",
+        "source": {"name": "팝플리", "type": "platform", "url": "https://popply.co.kr/popup/6551"},
+        "sources": [
+            {"name": "팝플리", "type": "platform", "url": "https://popply.co.kr/popup/6551"}
+        ],
+        "firstSeenAt": "2026-11-04T01:02:14.000Z",
+        "lastVerifiedAt": "2026-11-22T00:19:23.671Z",
+    }
+    record.update(overrides)
+    return record
+
+
+def _popup_payload(records: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "apiVersion": "v1",
+        "generatedAt": "2026-11-22T00:19:23.671Z",
+        "window": {"start": "2026-11-23", "end": "2026-11-29", "timeZone": "Asia/Seoul"},
+        "license": "Source-dependent. Each record includes its source URL.",
+        "items": records,
+    }
+
+
+def test_popup_record_maps_to_event_columns() -> None:
+    event = popup_ingest.parse_record(_popup_record(), now=NOW)
+    assert event is not None
+    assert (event["source"], event["external_id"]) == ("popup_map_kr", "popply-6551")
+    assert event["category"] == "exhibition" and event["raw_category"] == "팝업/전시·체험"
+    assert event["organizer"] == "상수리나무 아래"
+    assert (event["area"], event["region"]) == ("yongsan-yeouido", "영등포구")
+    assert event["official_url"] == "https://popply.co.kr/popup/6551"
+    assert event["image_url"].startswith("https://d8nffddmkwqeq.cloudfront.net/")
+    assert event["is_free"] is False and event["fee"] == popup_ingest.FEE_UNKNOWN
+    assert event["end_date"] == "2026-12-03T23:59:59+09:00"
+    kept = event["source_data"]
+    assert kept["confidence"] == 0.82 and kept["verificationStatus"] == "auto_parsed"
+    assert kept["source"]["name"] == "팝플리" and len(kept["sources"]) == 1
+    assert popup_ingest.parse_record(_popup_record(id=""), now=NOW) is None
+
+
+def test_popup_category_table_defaults_to_exhibition() -> None:
+    assert popup_ingest.map_category("전시·체험") == "exhibition"
+    assert popup_ingest.map_category("처음 보는 분류") == "exhibition"
+    assert set(popup_ingest.POPUP_CATEGORY_TO_CATEGORY.values()) <= {
+        "festival",
+        "exhibition",
+        "performance",
+    }
+
+
+def test_popup_filters_count_each_rule() -> None:
+    records = [
+        _popup_record(),
+        _popup_record(id="busan-1", region="부산"),
+        _popup_record(id="weak-1", confidence=0.5),
+        _popup_record(id="none-1", confidence=None),
+        _popup_record(id="old-1", period={"start": "2026-11-01", "end": "2026-11-26"}),
+        _popup_record(id="far-1", venue={"name": "x", "address": "서울 중구", "latitude": 35.1}),
+        _popup_record(id="swap-1", venue={"latitude": 126.9271941, "longitude": 37.5266691}),
+        _popup_record(id="", title="아이디 없음"),
+    ]
+    events, stats = popup_ingest.transform_records(records, now=NOW)
+    assert [event["external_id"] for event in events] == ["popply-6551", "far-1", "swap-1"]
+    assert {k: v for k, v in stats.items() if k != "confidence"} == {
+        "fetched": 8,
+        "dropped": 1,
+        "outside_seoul": 1,
+        "low_confidence": 2,
+        "ended": 1,
+        "without_coords": 1,
+        "parsed": 3,
+    }
+    assert stats["confidence"] == {"0.82": 4, "0.5": 1, "none": 1}
+    by_id = {event["external_id"]: event for event in events}
+    assert (by_id["far-1"]["lat"], by_id["far-1"]["lng"]) == (None, None)
+    assert (by_id["swap-1"]["lat"], by_id["swap-1"]["lng"]) == (37.5266691, 126.9271941)
+    assert "low_confidence=2" in popup_ingest.format_stats(stats)
+
+
+def test_popup_upsert_twice_inserts_nothing_the_second_time(db: _FakeSupabase) -> None:
+    payload = _popup_payload([_popup_record(), _popup_record(id="popply-2", title="둘째")])
+    records = popup_ingest.records_of(payload)
+    first = seoul_ingest.upsert_events(db, popup_ingest.transform_records(records, now=NOW)[0])
+    second = seoul_ingest.upsert_events(db, popup_ingest.transform_records(records, now=NOW)[0])
+    assert first["inserted"] == 2 and second == {"inserted": 0, "updated": 2, "duplicates": 0}
+    assert len(_events(db, "popup_map_kr")) == 2
+
+
+def test_popup_fetch_errors_are_short_and_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(200, text='{"items": [', request=request)  # cut-off body
+        return httpx.Response(200, json=_popup_payload([_popup_record()]), request=request)
+
+    monkeypatch.setattr(popup_ingest.time, "sleep", lambda _seconds: None)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert len(popup_ingest.fetch_records(client=client)) == 1
+    assert len(calls) == 2
+
+    def missing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="Not Found", request=request)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(missing)) as client,
+        pytest.raises(popup_ingest.PopupApiError, match="HTTP-404"),
+    ):
+        popup_ingest.fetch_records(client=client)
+
+
+# --------------------------------------------------------------------------
 # run_seed: steps, skips, dry run, translation sources, secret hygiene
 # --------------------------------------------------------------------------
 
 
 def _patch_http(monkeypatch: pytest.MonkeyPatch, transport: httpx.MockTransport) -> None:
-    """Every `httpx.Client()` the pipelines open uses `transport`."""
-    original = httpx.Client.__init__
+    """Every `httpx.Client()` the pipelines open uses `transport` (the last call wins)."""
 
     def init(self: httpx.Client, *args: Any, **kwargs: Any) -> None:
         kwargs["transport"] = transport
-        original(self, *args, **kwargs)
+        _CLIENT_INIT(self, *args, **kwargs)
 
     monkeypatch.setattr(httpx.Client, "__init__", init)
 
@@ -302,6 +439,7 @@ def _set_env(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
 def seeded(monkeypatch: pytest.MonkeyPatch, db: _FakeSupabase) -> Callable[..., int]:
     """`run(argv)`: run_seed against the fake database."""
     monkeypatch.setattr(run_seed, "get_supabase", lambda: db)
+    _patch_http(monkeypatch, _seoul_transport({}))  # tests override; nothing reaches the network
 
     def run(*argv: str) -> int:
         return run_seed.main(list(argv))
@@ -332,6 +470,9 @@ def test_run_seed_runs_reservation_after_culture_and_is_idempotent(
     pages = {
         "culturalEventInfo": _culture_payload(),
         "ListPublicReservationCulture": _reservation_payload(rows),
+        "popup": _popup_payload(
+            [_popup_record(period={"start": "2026-11-19", "end": "2099-12-03"})]
+        ),
     }
     _patch_http(monkeypatch, _seoul_transport(pages))
 
@@ -344,8 +485,12 @@ def test_run_seed_runs_reservation_after_culture_and_is_idempotent(
     assert lines[0].startswith("demo seed:") and lines[1].startswith("seoul ingest:")
     assert lines[2].startswith("seoul reservation: fetched=2 ") and "paid=1" in lines[2]
     assert "inserted=1 updated=0" in lines[2]
-    assert "inserted=0 updated=1" in second.out
+    assert lines[3].startswith("popup ingest: fetched=1 ") and "inserted=1 updated=0" in lines[3]
+    assert lines[4].startswith("ja translation: skipped")
+    again = second.out.splitlines()
+    assert again[2].endswith("inserted=0 updated=1") and again[3].endswith("inserted=0 updated=1")
     assert len(_events(db, "seoul_reservation")) == 1
+    assert len(_events(db, "popup_map_kr")) == 1
     assert FAKE_SEOUL_KEY not in first.out + first.err + second.out + second.err
 
 
@@ -356,9 +501,11 @@ def test_run_seed_skip_flags_and_missing_key(
     out = capsys.readouterr().out
     assert "seoul reservation: skipped (SEOUL_OPEN_API_KEY is not set)" in out
 
-    assert seeded("--skip-seoul", "--skip-reservation", "--skip-translate") == run_seed.EXIT_OK
+    argv = ("--skip-seoul", "--skip-reservation", "--skip-popup", "--skip-translate")
+    assert seeded(*argv) == run_seed.EXIT_OK
     out = capsys.readouterr().out
     assert "seoul reservation: skipped (--skip-reservation)" in out
+    assert "popup ingest: skipped (--skip-popup)" in out
     assert [row["source"] for row in db.rows("events")] == ["seed"]
 
 
@@ -372,11 +519,13 @@ def test_run_seed_dry_run_writes_nothing(
     pages = {
         "culturalEventInfo": _culture_payload(),
         "ListPublicReservationCulture": _reservation_payload([_reservation_row()]),
+        "popup": _popup_payload([_popup_record()]),
     }
     _patch_http(monkeypatch, _seoul_transport(pages))
     assert seeded("--dry-run", "--skip-translate") == run_seed.EXIT_OK
     out = capsys.readouterr().out
     assert "seoul reservation (dry run): fetched=1 " in out and "would_write=1" in out
+    assert "popup ingest (dry run): fetched=1 " in out
     assert db.rows("events") == []
 
 
@@ -386,6 +535,8 @@ def test_run_seed_reservation_failure_is_one_redacted_line(
     _set_env(monkeypatch, SEOUL_OPEN_API_KEY=FAKE_SEOUL_KEY)
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "shynewsky.github.io":
+            return httpx.Response(200, json=_popup_payload([]), request=request)
         if "ListPublicReservationCulture" in request.url.path:
             raise httpx.ConnectError(f"cannot reach {request.url}", request=request)
         return httpx.Response(200, json=_culture_payload(), request=request)
@@ -399,7 +550,7 @@ def test_run_seed_reservation_failure_is_one_redacted_line(
 
 
 def test_translation_selects_untranslated_rows_of_the_new_sources() -> None:
-    assert {"seoul_culture", "seoul_reservation"} <= set(run_seed.TRANSLATE_SOURCES)
+    assert {"seoul_culture", "seoul_reservation", "popup_map_kr"} <= set(run_seed.TRANSLATE_SOURCES)
 
     db = _FakeSupabase()
     events, _ = seoul_reservation_ingest.transform_rows(
