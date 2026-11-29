@@ -77,11 +77,22 @@ EXTRACTED_KEYS = {
     "clarifyingQuestionJa",
 }  # fmt: skip
 
+# D15: the settings that choose and shape the ElevenLabs voice.
+D15_SETTINGS = (
+    "SPEECH_PROVIDER",
+    "ELEVENLABS_API_KEY",
+    "ELEVENLABS_VOICE_ID",
+    "ELEVENLABS_TTS_MODEL",
+    "ELEVENLABS_TTS_FALLBACK_MODEL",
+    "ELEVENLABS_PRIMARY_TIMEOUT_SECONDS",
+)
+
 SEAM_PARAMS: dict[str, tuple[str, ...]] = {
     "request_transcription": ("audio", "filename", "content_type"),
     "request_extraction": ("text", "history", "today"),
     "request_recommendation": ("text", "filters", "events"),
     "request_speech": ("text",),
+    "request_elevenlabs_speech": ("text", "model"),
 }
 
 
@@ -600,10 +611,12 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "SUPABASE_SERVICE_ROLE_KEY",
         "SUPABASE_ANON_KEY",
         "OPENAI_API_KEY",
+        *D15_SETTINGS,
     ):
         monkeypatch.delenv(name, raising=False)
     # An empty value also overrides a key that a local `.env` file might hold.
     monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "")
     monkeypatch.setenv("JWT_SECRET_KEY", FAKE_JWT_SECRET)
     monkeypatch.setenv("API_PREFIX", "/api")
     get_settings.cache_clear()
@@ -5059,3 +5072,513 @@ def test_speech_openapi_adds_one_path(client: TestClient) -> None:
     assert schema["required"] == ["text"]
     assert schema["properties"]["text"]["maxLength"] == 600
     assert "security" not in op
+
+
+# --------------------------------------------------------------------------
+# D15: the speech audio from ElevenLabs, chosen by SPEECH_PROVIDER (calls faked)
+# --------------------------------------------------------------------------
+
+FAKE_ELEVEN_KEY = "test-only-elevenlabs-key-not-real"
+_PIPI = "n7534fCgBXcPEM82JQYu"
+_ELEVEN_MP3 = b"ID3\x04\x00eleven-fake-audio"
+_FLASH_MP3 = b"ID3\x04\x00flash-fake-audio"
+_ELEVEN_URL = f"https://api.elevenlabs.io/v1/text-to-speech/{_PIPI}"
+
+
+def _eleven_env(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
+    for name, value in values.items():
+        monkeypatch.setenv(name.upper(), value)
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def eleven(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ElevenLabs chosen with a fake key; every seam first fails, as with `openai_key`."""
+    _eleven_env(monkeypatch, SPEECH_PROVIDER="elevenlabs", ELEVENLABS_API_KEY=FAKE_ELEVEN_KEY)
+    for name in SEAM_PARAMS:
+        _patch_seam(monkeypatch, name, raises=RuntimeError("seam not patched in this test"))
+
+
+def _patch_models(
+    monkeypatch: pytest.MonkeyPatch, **by_model: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """Fake `request_elevenlabs_speech` per model: {"returns"|"raises"|"delay"}."""
+    calls: list[tuple[str, str]] = []
+
+    async def fake(text: str, model: str) -> Any:
+        calls.append((model, text))
+        spec = by_model[model]
+        if spec.get("delay"):
+            await asyncio.sleep(spec["delay"])
+        if "raises" in spec:
+            raise spec["raises"]
+        return spec["returns"]
+
+    monkeypatch.setattr("app.services.concierge.request_elevenlabs_speech", fake)
+    return calls
+
+
+def _mock_eleven(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, Callable[[], httpx.Response]]
+) -> list[httpx.Request]:
+    """Put an `httpx.MockTransport` behind `_elevenlabs_client`, answering per model id."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return answers[json.loads(request.content)["model_id"]]()
+
+    def client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(_svc(), "_elevenlabs_client", client)
+    # The real seam, not the failing fake the `eleven` fixture put there.
+    monkeypatch.setattr(_svc(), "request_elevenlabs_speech", _real_eleven_seam)
+    return requests
+
+
+_real_eleven_seam = importlib.import_module("app.services.concierge").request_elevenlabs_speech
+
+
+def _ok(audio: bytes) -> Callable[[], httpx.Response]:
+    return lambda: httpx.Response(200, content=audio, headers={"content-type": "audio/mpeg"})
+
+
+def _error(status: int, detail: dict[str, Any]) -> Callable[[], httpx.Response]:
+    return lambda: httpx.Response(status, json={"detail": detail})
+
+
+def _network_error() -> httpx.Response:
+    raise httpx.ConnectError("connection refused")
+
+
+# --- settings ---
+
+
+def test_d15_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in D15_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    settings = importlib.import_module("app.core.config").Settings(_env_file=None)
+    assert settings.speech_provider == "openai"
+    assert settings.elevenlabs_api_key == ""
+    assert settings.elevenlabs_voice_id == _PIPI
+    assert settings.elevenlabs_tts_model == "eleven_v4"
+    assert settings.elevenlabs_tts_fallback_model == "eleven_flash_v2_5"
+    assert settings.elevenlabs_primary_timeout_seconds == 2.5
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("openai", "openai"),
+        ("OpenAI", "openai"),
+        ("ElevenLabs", "elevenlabs"),
+        (" elevenlabs ", "elevenlabs"),
+    ],
+)
+def test_d15_provider_is_case_insensitive(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: str
+) -> None:
+    _eleven_env(monkeypatch, SPEECH_PROVIDER=value)
+    assert get_settings().speech_provider == expected
+
+
+@pytest.mark.parametrize("value", ["eleven", "google", "", "openai,elevenlabs"])
+def test_d15_unknown_provider_is_refused_when_settings_load(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _eleven_env(monkeypatch, SPEECH_PROVIDER=value)
+    with pytest.raises(ValueError, match="speech_provider"):
+        get_settings()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "0.0"])
+def test_d15_non_positive_primary_timeout_is_refused(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _eleven_env(monkeypatch, ELEVENLABS_PRIMARY_TIMEOUT_SECONDS=value)
+    with pytest.raises(ValueError, match="elevenlabs_primary_timeout_seconds"):
+        get_settings()
+
+
+def test_d15_env_example_lists_every_new_setting_and_leaves_the_key_empty() -> None:
+    from app.core.config import PROJECT_ROOT
+
+    text = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+    values = {
+        line.split("=", 1)[0].strip(): line.split("=", 1)[1].strip()
+        for line in text.splitlines()
+        if "=" in line and not line.lstrip().startswith("#")
+    }
+    assert set(D15_SETTINGS) <= set(values)
+    assert values["ELEVENLABS_API_KEY"] == ""
+    assert values["SPEECH_PROVIDER"] == "openai"
+
+
+def test_d15_no_key_shaped_string_in_the_repository() -> None:
+    """No file may hold a string shaped like a real ElevenLabs key."""
+    from app.core.config import PROJECT_ROOT
+
+    shape = re.compile("sk" + "_[0-9a-f]{48}")
+    found: list[str] = []
+    roots = [PROJECT_ROOT / name for name in ("app", "pipelines", "tests", "supabase")]
+    files = [path for root in roots for path in root.rglob("*") if path.is_file()]
+    files += [PROJECT_ROOT / ".env.example", PROJECT_ROOT / "README.md"]
+    for path in files:
+        if "__pycache__" in path.parts or not path.exists():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        if shape.search(text):
+            found.append(str(path.relative_to(PROJECT_ROOT)))
+    assert found == []
+
+
+# --- the openai path is today's path ---
+
+
+@pytest.mark.parametrize("provider", [None, "openai", "OPENAI"])
+def test_d15_openai_provider_sends_todays_request(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, provider: str | None
+) -> None:
+    if provider is not None:
+        monkeypatch.setenv("SPEECH_PROVIDER", provider)
+    # An ElevenLabs key alone never switches the provider.
+    _eleven_env(monkeypatch, OPENAI_API_KEY=FAKE_OPENAI_KEY, ELEVENLABS_API_KEY=FAKE_ELEVEN_KEY)
+    eleven_calls = _patch_models(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(_svc(), "_openai_client", lambda: _FakeSpeechClient(calls))
+    response = _speak(client, {"text": "今週末は新村でお祭りがあります。"})
+    assert response.status_code == 200, response.text
+    assert response.content == _MP3
+    assert calls == [
+        {
+            "model": "gpt-4o-mini-tts-2025-12-15",
+            "voice": "coral",
+            "input": "今週末は新村でお祭りがあります。",
+            "instructions": _SPEECH_INSTRUCTIONS,
+            "response_format": "mp3",
+        }
+    ]
+    assert eleven_calls == []
+
+
+# --- the ElevenLabs request ---
+
+
+def test_d15_elevenlabs_request_and_response(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    openai_calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    requests = _mock_eleven(monkeypatch, {"eleven_v4": _ok(_ELEVEN_MP3)})
+    response = _speak(client, {"text": "  今週末は新村でお祭りがあります。  "})
+    assert response.status_code == 200, response.text
+    assert response.content == _ELEVEN_MP3
+    assert response.headers["content-type"] == "audio/mpeg"
+    assert response.headers["cache-control"] == "no-store"
+    assert len(requests) == 1
+    sent = requests[0]
+    assert sent.method == "POST"
+    assert str(sent.url).split("?")[0] == _ELEVEN_URL
+    assert dict(sent.url.params) == {"output_format": "mp3_44100_128"}
+    assert sent.headers["xi-api-key"] == FAKE_ELEVEN_KEY
+    assert json.loads(sent.content) == {
+        "text": "今週末は新村でお祭りがあります。",
+        "model_id": "eleven_v4",
+        "language_code": "ja",
+    }
+    assert openai_calls == []
+
+
+def test_d15_voice_and_models_come_from_settings(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    _eleven_env(
+        monkeypatch,
+        ELEVENLABS_VOICE_ID="voice-x",
+        ELEVENLABS_TTS_MODEL="eleven_v4_turbo",
+        ELEVENLABS_TTS_FALLBACK_MODEL="",
+    )
+    requests = _mock_eleven(monkeypatch, {"eleven_v4_turbo": _ok(_ELEVEN_MP3)})
+    assert _speak(client, {"text": "こんにちは"}).status_code == 200
+    assert requests[0].url.path == "/v1/text-to-speech/voice-x"
+    assert json.loads(requests[0].content)["model_id"] == "eleven_v4_turbo"
+
+
+def test_d15_no_key_is_503_and_nothing_is_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    # The OpenAI key does not stand in for the chosen provider's key.
+    _eleven_env(monkeypatch, ELEVENLABS_API_KEY="", OPENAI_API_KEY=FAKE_OPENAI_KEY)
+    requests = _mock_eleven(monkeypatch, {"eleven_v4": _ok(_ELEVEN_MP3)})
+    openai_calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    _assert_error(_speak(client, {"text": "こんにちは"}), 503, "OPENAI_NOT_CONFIGURED")
+    assert requests == []
+    assert openai_calls == []
+
+
+# --- two tries ---
+
+
+def test_d15_first_model_in_time_is_one_call(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    calls = _patch_models(
+        monkeypatch, eleven_v4={"returns": _ELEVEN_MP3}, eleven_flash_v2_5={"returns": _FLASH_MP3}
+    )
+    assert _speak(client, {"text": "こんにちは"}).content == _ELEVEN_MP3
+    assert calls == [("eleven_v4", "こんにちは")]
+
+
+def test_d15_slow_first_model_asks_the_fallback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    _eleven_env(monkeypatch, ELEVENLABS_PRIMARY_TIMEOUT_SECONDS="0.05")
+    calls = _patch_models(
+        monkeypatch,
+        eleven_v4={"returns": _ELEVEN_MP3, "delay": 1.0},
+        eleven_flash_v2_5={"returns": _FLASH_MP3},
+    )
+    response = _speak(client, {"text": "こんにちは"})
+    assert response.status_code == 200, response.text
+    assert response.content == _FLASH_MP3
+    assert [model for model, _ in calls] == ["eleven_v4", "eleven_flash_v2_5"]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        _error(401, {"status": "invalid_api_key", "message": "x"}),
+        _error(429, {"code": "rate_limit_exceeded", "message": "x"}),
+        _error(500, {"code": "internal_error"}),
+        _network_error,
+        _ok(b""),
+    ],
+    ids=["401", "429", "500", "network-error", "empty-body"],
+)
+def test_d15_failing_first_model_asks_the_fallback(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    eleven: None,
+    first: Callable[[], httpx.Response],
+) -> None:
+    requests = _mock_eleven(monkeypatch, {"eleven_v4": first, "eleven_flash_v2_5": _ok(_FLASH_MP3)})
+    response = _speak(client, {"text": "こんにちは"})
+    assert response.status_code == 200, response.text
+    assert response.content == _FLASH_MP3
+    models = [json.loads(request.content)["model_id"] for request in requests]
+    assert models == ["eleven_v4", "eleven_flash_v2_5"]
+
+
+def test_d15_both_fail_is_502_and_nothing_is_cached(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    requests = _mock_eleven(
+        monkeypatch,
+        {
+            "eleven_v4": _error(500, {"code": "internal_error"}),
+            "eleven_flash_v2_5": _error(503, {"status": "system_busy"}),
+        },
+    )
+    _assert_error(_speak(client, {"text": "こんにちは"}), 502, "TRANSCRIBE_FAILED")
+    _assert_error(_speak(client, {"text": "こんにちは"}), 502, "TRANSCRIBE_FAILED")
+    assert len(requests) == 4  # nothing was cached
+
+
+@pytest.mark.parametrize("returns", [None, "not bytes", b""], ids=["none", "str", "empty"])
+def test_d15_non_bytes_or_empty_results_count_as_failures(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None, returns: Any
+) -> None:
+    calls = _patch_models(
+        monkeypatch, eleven_v4={"returns": returns}, eleven_flash_v2_5={"returns": returns}
+    )
+    _assert_error(_speak(client, {"text": "こんにちは"}), 502, "TRANSCRIBE_FAILED")
+    assert len(calls) == 2
+
+
+def test_d15_out_of_time_overall_is_504(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    monkeypatch.setattr(_svc(), "OPENAI_TIMEOUT_SECONDS", 0.2)
+    _eleven_env(monkeypatch, ELEVENLABS_PRIMARY_TIMEOUT_SECONDS="0.05")
+    calls = _patch_models(
+        monkeypatch,
+        eleven_v4={"returns": _ELEVEN_MP3, "delay": 1.0},
+        eleven_flash_v2_5={"returns": _FLASH_MP3, "delay": 1.0},
+    )
+    started = time.monotonic()
+    _assert_error(_speak(client, {"text": "こんにちは"}), 504, "TRANSCRIBE_TIMEOUT")
+    assert time.monotonic() - started < 0.9
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fallback", ["", "eleven_v4"], ids=["none", "same-as-first"])
+def test_d15_without_a_distinct_fallback_there_is_one_call(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None, fallback: str
+) -> None:
+    _eleven_env(monkeypatch, ELEVENLABS_TTS_FALLBACK_MODEL=fallback)
+    calls = _patch_models(monkeypatch, eleven_v4={"raises": RuntimeError("boom")})
+    _assert_error(_speak(client, {"text": "こんにちは"}), 502, "TRANSCRIBE_FAILED")
+    assert len(calls) == 1
+
+
+def test_d15_without_a_fallback_the_first_model_may_use_the_whole_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    _eleven_env(
+        monkeypatch, ELEVENLABS_TTS_FALLBACK_MODEL="", ELEVENLABS_PRIMARY_TIMEOUT_SECONDS="0.05"
+    )
+    calls = _patch_models(monkeypatch, eleven_v4={"returns": _ELEVEN_MP3, "delay": 0.2})
+    assert _speak(client, {"text": "こんにちは"}).content == _ELEVEN_MP3
+    assert len(calls) == 1
+
+
+# --- cache ---
+
+
+def test_d15_cache_same_text_calls_once(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    calls = _patch_models(monkeypatch, eleven_v4={"returns": _ELEVEN_MP3})
+    assert _speak(client, {"text": "こんにちは"}).content == _ELEVEN_MP3
+    assert _speak(client, {"text": " こんにちは "}).content == _ELEVEN_MP3
+    assert len(calls) == 1
+
+
+def test_d15_cache_reuses_a_clip_from_the_fallback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    calls = _patch_models(
+        monkeypatch,
+        eleven_v4={"raises": RuntimeError("boom")},
+        eleven_flash_v2_5={"returns": _FLASH_MP3},
+    )
+    assert _speak(client, {"text": "こんにちは"}).content == _FLASH_MP3
+    assert _speak(client, {"text": "こんにちは"}).content == _FLASH_MP3
+    assert [model for model, _ in calls] == ["eleven_v4", "eleven_flash_v2_5"]
+    key = ("elevenlabs", "eleven_flash_v2_5", _PIPI, "こんにちは")
+    assert _svc()._speech_cache_get(key) == _FLASH_MP3
+    assert _svc()._speech_cache_get(("elevenlabs", "eleven_v4", _PIPI, "こんにちは")) is None
+
+
+def test_d15_cache_prefers_the_first_models_clip(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    calls = _patch_models(monkeypatch)
+    _svc()._speech_cache_put(("elevenlabs", "eleven_flash_v2_5", _PIPI, "あ"), _FLASH_MP3)
+    _svc()._speech_cache_put(("elevenlabs", "eleven_v4", _PIPI, "あ"), _ELEVEN_MP3)
+    assert _speak(client, {"text": "あ"}).content == _ELEVEN_MP3
+    assert calls == []
+
+
+def test_d15_cache_never_crosses_providers(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    eleven_calls = _patch_models(monkeypatch, eleven_v4={"returns": _ELEVEN_MP3})
+    openai_calls = _patch_seam(monkeypatch, "request_speech", returns=_MP3)
+    # An OpenAI clip of the same text is not served while the provider is ElevenLabs ...
+    _svc()._speech_cache_put(("openai", "gpt-4o-mini-tts-2025-12-15", "coral", "こんにちは"), _MP3)
+    assert _speak(client, {"text": "こんにちは"}).content == _ELEVEN_MP3
+    assert len(eleven_calls) == 1
+    # ... and an ElevenLabs clip is not served after switching back.
+    _eleven_env(monkeypatch, SPEECH_PROVIDER="openai", OPENAI_API_KEY=FAKE_OPENAI_KEY)
+    _svc().reset_speech_cache()
+    _svc()._speech_cache_put(("elevenlabs", "eleven_v4", _PIPI, "こんばんは"), _ELEVEN_MP3)
+    assert _speak(client, {"text": "こんばんは"}).content == _MP3
+    assert len(openai_calls) == 1
+    assert len(eleven_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"ELEVENLABS_TTS_MODEL": "eleven_v4_turbo"}, {"ELEVENLABS_VOICE_ID": "voice-x"}],
+    ids=["model", "voice"],
+)
+def test_d15_cache_key_includes_model_and_voice(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None, change: dict[str, str]
+) -> None:
+    calls = _patch_models(
+        monkeypatch, eleven_v4={"returns": _ELEVEN_MP3}, eleven_v4_turbo={"returns": _ELEVEN_MP3}
+    )
+    assert _speak(client, {"text": "こんにちは"}).status_code == 200
+    _eleven_env(monkeypatch, **change)
+    assert _speak(client, {"text": "こんにちは"}).status_code == 200
+    assert len(calls) == 2
+
+
+def test_d15_cache_still_keeps_64(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    calls = _patch_models(monkeypatch, eleven_v4={"returns": _ELEVEN_MP3})
+    for index in range(65):
+        _svc().reset_rate_limits()
+        assert _speak(client, {"text": f"文 {index}"}).status_code == 200
+    assert len(_svc()._speech_cache) == 64
+    assert _speak(client, {"text": "文 64"}).status_code == 200
+    assert len(calls) == 65
+    assert _speak(client, {"text": "文 0"}).status_code == 200
+    assert len(calls) == 66
+
+
+# --- logs and contract ---
+
+
+def test_d15_logs_hold_no_text_audio_or_key(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    eleven: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "秘密の文章XYZ789"
+    caplog.set_level(logging.DEBUG)
+    # Success, then fallback after a 401, then both failing, then a network error and
+    # an empty body, then a slow first model, then no key.
+    _mock_eleven(monkeypatch, {"eleven_v4": _ok(_ELEVEN_MP3)})
+    assert _speak(client, {"text": secret}).status_code == 200
+    _mock_eleven(
+        monkeypatch,
+        {
+            "eleven_v4": _error(401, {"status": "invalid_api_key", "message": secret}),
+            "eleven_flash_v2_5": _ok(_FLASH_MP3),
+        },
+    )
+    assert _speak(client, {"text": secret + "1"}).status_code == 200
+    _mock_eleven(
+        monkeypatch,
+        {
+            "eleven_v4": _error(429, {"code": "rate_limit_exceeded", "message": secret}),
+            "eleven_flash_v2_5": _error(500, {"code": "internal_error", "message": secret}),
+        },
+    )
+    assert _speak(client, {"text": secret + "2"}).status_code == 502
+    _mock_eleven(monkeypatch, {"eleven_v4": _network_error, "eleven_flash_v2_5": _ok(b"")})
+    assert _speak(client, {"text": secret + "3"}).status_code == 502
+    _eleven_env(monkeypatch, ELEVENLABS_PRIMARY_TIMEOUT_SECONDS="0.05")
+    _patch_models(
+        monkeypatch,
+        eleven_v4={"returns": _ELEVEN_MP3, "delay": 1.0},
+        eleven_flash_v2_5={"raises": RuntimeError(secret)},
+    )
+    assert _speak(client, {"text": secret + "4"}).status_code == 502
+    _eleven_env(monkeypatch, ELEVENLABS_API_KEY="")
+    assert _speak(client, {"text": secret + "5"}).status_code == 503
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert secret not in logged
+    assert "fake-audio" not in logged
+    assert FAKE_ELEVEN_KEY not in logged
+    # What is logged: the reason for the fallback, with status and the provider's code.
+    assert "status=401" in logged and "invalid_api_key" in logged
+    assert "rate_limit_exceeded" in logged and "internal_error" in logged
+    assert "ConnectError" in logged
+    assert "TimeoutError" in logged
+    fallback_lines = [r.getMessage() for r in caplog.records if "fallback" in r.getMessage()]
+    assert len(fallback_lines) == 4
+
+
+def test_d15_openapi_is_the_same_for_both_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    create_app = importlib.import_module("app.main").create_app
+    openai_doc = create_app().openapi()
+    _eleven_env(monkeypatch, SPEECH_PROVIDER="elevenlabs", ELEVENLABS_API_KEY=FAKE_ELEVEN_KEY)
+    assert create_app().openapi() == openai_doc
