@@ -51,7 +51,7 @@ def _to_model(
     return CompanionComment(
         id=row["id"],
         post_id=row["post_id"],
-        author=_user_summary(users, row["author_id"]),
+        author=_user_summary(users, row["author_id"], with_picture=user_id is not None),
         content=row["content"],
         created_at=to_kst_iso(row["created_at"]),
         is_mine=user_id is not None and row["author_id"] == user_id,

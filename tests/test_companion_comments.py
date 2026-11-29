@@ -518,10 +518,12 @@ def test_comment_author_carries_the_picture_but_never_the_bio(
     assert list(created.json()["author"]) == ["id", "nickname", "pictureUrl", "avatarEmoji", "bio"]
     assert created.json()["author"] == expected
 
-    for headers in ({}, auth(OTHER)):
+    # The picture is only for signed-in viewers (owner's decision, 11/29 16:23).
+    for headers, seen in (({}, {**expected, "pictureUrl": None}), (auth(OTHER), expected)):
         listing = client.get(url(POST), headers=headers)
-        assert listing.json()["items"][0]["author"] == expected
+        assert listing.json()["items"][0]["author"] == seen
         assert "내 소개" not in listing.text
+    assert "profile.line-scdn.net" not in client.get(url(POST)).text
 
     edited = patch_comment(client, created.json()["id"], "edited")
     assert edited.json()["author"] == expected
@@ -542,3 +544,19 @@ def test_comment_author_carries_the_emoji_avatar(client: TestClient, fake: FakeS
 
     assert created.json()["author"] == {**OTHER_SUMMARY, "avatarEmoji": "🦊"}
     assert client.get(url(POST)).json()["items"][0]["author"]["avatarEmoji"] == "🦊"
+
+
+def test_comment_list_shows_the_picture_to_any_signed_in_viewer(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    picture = "https://profile.line-scdn.net/other"
+    _set_profile(fake, OTHER, picture_url=picture, avatar_emoji="🦊")
+    assert post_comment(client, "hello").status_code == 201
+    viewer = next(row for row in fake.tables["users"] if row["id"] != OTHER)
+    viewer["provider"] = "demo"  # a guest is signed in like anyone else
+
+    signed_in = client.get(url(POST), headers=auth(viewer["id"])).json()["items"][0]["author"]
+    anonymous = client.get(url(POST)).json()["items"][0]["author"]
+
+    assert (signed_in["pictureUrl"], signed_in["avatarEmoji"]) == (picture, "🦊")
+    assert (anonymous["pictureUrl"], anonymous["avatarEmoji"]) == (None, "🦊")

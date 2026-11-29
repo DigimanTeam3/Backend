@@ -1674,13 +1674,20 @@ def test_list_carries_the_picture_but_never_a_bio(
     client: TestClient, fake: FakeSupabase, user: int | None
 ) -> None:
     _post_with_member_and_request(client, fake)
+    for row in fake.tables["users"]:
+        if row["id"] == D:
+            row["provider"] = "demo"  # a guest is signed in like anyone else
 
     response = list_posts(client, user=user)
 
     assert response.status_code == 200, response.text
     (item,) = response.json()["items"]
     assert list(item["author"]) == USER_SUMMARY_KEYS
-    assert item["author"] == user_summary(AUTHOR, pictureUrl=PICTURES[AUTHOR])
+    # The picture is only for signed-in viewers (owner's decision, 11/29 16:23).
+    picture = PICTURES[AUTHOR] if user is not None else None
+    assert item["author"] == user_summary(AUTHOR, pictureUrl=picture)
+    if user is None:
+        assert PICTURES[AUTHOR] not in response.text
     assert not any(bio in response.text for bio in BIOS.values())
 
 
@@ -1715,8 +1722,11 @@ def test_emoji_avatar_is_carried_wherever_the_picture_is(
     )
     assert [seat["user"]["avatarEmoji"] for seat in body["members"]] == ["🦊", "👍🏽"]
     assert body["requests"][0]["user"]["avatarEmoji"] == "🇰🇷"
-    (item,) = list_posts(client).json()["items"]
+    (item,) = list_posts(client, user=D).json()["items"]
     assert item["author"] == user_summary(AUTHOR, pictureUrl=PICTURES[AUTHOR], avatarEmoji="🦊")
+    # Without a sign-in the picture is withheld; the emoji, which the user chose, is not.
+    (item,) = list_posts(client).json()["items"]
+    assert item["author"] == user_summary(AUTHOR, avatarEmoji="🦊")
 
 
 def test_blank_emoji_avatar_is_null(client: TestClient, fake: FakeSupabase) -> None:

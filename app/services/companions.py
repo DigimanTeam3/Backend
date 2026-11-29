@@ -159,14 +159,22 @@ def _text_or_none(value: Any) -> str | None:
 
 
 def _user_summary(
-    users: dict[int, dict[str, Any]], user_id: int, *, with_bio: bool = False
+    users: dict[int, dict[str, Any]],
+    user_id: int,
+    *,
+    with_bio: bool = False,
+    with_picture: bool = True,
 ) -> UserSummary:
-    """`with_bio` is set only by the post detail, which needs a sign-in."""
+    """`with_bio` is set only by the post detail, which needs a sign-in.
+
+    `with_picture` is false for a viewer who is not signed in: a picture is shown only to
+    signed-in viewers. The emoji, which the user chose to be seen, is always answered.
+    """
     user = users.get(user_id, {})
     return UserSummary(
         id=user_id,
         nickname=user.get("display_name") or "",
-        picture_url=_text_or_none(user.get("picture_url")),
+        picture_url=_text_or_none(user.get("picture_url")) if with_picture else None,
         avatar_emoji=_text_or_none(user.get("avatar_emoji")),
         bio=_text_or_none(user.get("bio")) if with_bio else None,
     )
@@ -198,7 +206,7 @@ def _summary_fields(
     return {
         "id": post["id"],
         "event_id": post["event_id"],
-        "author": _user_summary(users, post["author_id"]),
+        "author": _user_summary(users, post["author_id"], with_picture=user_id is not None),
         "intro": post["intro"],
         "meet_at": to_kst_iso(post["meet_at"]),
         "capacity": post["capacity"],
