@@ -63,7 +63,9 @@ SUMMARY_KEYS = {
     "source",
     "rawCategory",
 }
-LIST_ITEM_KEYS = SUMMARY_KEYS | {"distance"}
+# D13: the caller's heart, on the list item and the detail only (not on the map summary).
+FAVORITE_KEYS = {"isFavorite"}
+LIST_ITEM_KEYS = SUMMARY_KEYS | {"distance"} | FAVORITE_KEYS
 DETAIL_KEYS = SUMMARY_KEYS | {
     "officialUrl",
     "organizer",
@@ -82,6 +84,7 @@ DETAIL_KEYS = SUMMARY_KEYS | {
     "missionCount",
     "myParticipationStatus",
 }
+DETAIL_KEYS |= FAVORITE_KEYS
 LOGIN_KEYS = {"accessToken", "expiresAt", "user"}
 LOGIN_USER_KEYS = {"id", "displayName", "pictureUrl"}
 
@@ -872,6 +875,7 @@ def test_list_item_values_are_camel_case_and_kst(
         "distance": None,
         "source": "seed",
         "rawCategory": "축제-문화/예술",
+        "isFavorite": False,  # D13: no token
     }
     null_coords = next(i for i in body["items"] if i["id"] == 4)
     assert null_coords["lat"] is None and null_coords["lng"] is None
@@ -1398,6 +1402,7 @@ def test_detail_shape_and_values_anonymous(client: TestClient, fake_db: _FakeSup
         "rawCategory": "축제-문화/예술",
         "officialUrl": None,
         "organizer": None,  # stored as ""
+        "isFavorite": False,  # D13: no token
     }
     assert KST_ISO.match(body["startDate"])
 
@@ -2025,11 +2030,18 @@ def test_origin_keys_come_after_every_existing_key(
 ) -> None:
     _add_popup(fake_db, now)
     item = client.get("/api/events").json()["items"][0]
-    assert list(item) == [*_CARD_ORDER, "distance", "source", "rawCategory"]
+    assert list(item) == [*_CARD_ORDER, "distance", "source", "rawCategory", "isFavorite"]
     map_item = client.get("/api/events/map").json()["items"][0]
     assert list(map_item) == [*_CARD_ORDER, "source", "rawCategory"]
     detail = client.get("/api/events/9").json()
-    assert list(detail) == [*_DETAIL_ORDER, "source", "rawCategory", "officialUrl", "organizer"]
+    assert list(detail) == [
+        *_DETAIL_ORDER,
+        "source",
+        "rawCategory",
+        "officialUrl",
+        "organizer",
+        "isFavorite",
+    ]
 
 
 def test_origin_keys_carry_the_stored_values(

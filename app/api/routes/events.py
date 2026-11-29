@@ -1,5 +1,8 @@
 """Public event endpoints: list (S02/S03), 3D map (S04), detail (S05).
 
+The list reads a token leniently (`LenientUser`: a bad one is "not signed in", D13) and
+the detail strictly (`OptionalUser`: a bad one is a 401); both only use it for flags.
+
 Query values are declared as plain strings and validated in
 `app.services.events`, so every bad value is `400 INVALID_PARAMETER` with `field`.
 `/map` is declared before `/{eventId}` so it is not taken as an id.
@@ -9,7 +12,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path, Query
 
-from app.core.security import OptionalUser
+from app.core.security import LenientUser, OptionalUser
 from app.db.supabase import SupabaseDep
 from app.schemas.base import PageResponse
 from app.schemas.event import EventDetail, EventListItem, EventMapResponse
@@ -23,6 +26,7 @@ QueryStr = str | None
 @router.get("", response_model=PageResponse[EventListItem])
 def list_events(
     supabase: SupabaseDep,
+    user_id: LenientUser,
     keyword: Annotated[QueryStr, Query()] = None,
     category: Annotated[QueryStr, Query()] = None,
     area: Annotated[QueryStr, Query()] = None,
@@ -48,7 +52,7 @@ def list_events(
         page=page,
         size=size,
     )
-    return event_service.list_events(supabase, params)
+    return event_service.list_events(supabase, params, user_id)
 
 
 @router.get("/map", response_model=EventMapResponse)

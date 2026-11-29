@@ -128,6 +128,15 @@ D8_COMPANION_EXTRAS = frozenset(
     }
 )
 
+# D13 (owner, 2026-11-29 11:05): a heart on an event. No SPEC row yet; all three need a user.
+D13_FAVORITE_EXTRAS = frozenset(
+    {
+        ("POST", "/api/events/{eventId}/favorite"),
+        ("DELETE", "/api/events/{eventId}/favorite"),
+        ("GET", "/api/me/favorites"),
+    }
+)
+
 
 def _loose(path: str) -> str:
     return re.sub(r"\{[^}]+\}", "{}", path)
@@ -779,7 +788,7 @@ def test_spec_tier01_operation_exists(d6_openapi: dict, method: str, path: str) 
 
 def test_no_operation_outside_spec(d6_openapi: dict) -> None:
     known = {(m, _loose(p)) for m, p, _ in SPEC_TIER01 + SPEC_TIER2} | {
-        (m, _loose(p)) for m, p in BACKEND_EXTRAS | D8_COMPANION_EXTRAS
+        (m, _loose(p)) for m, p in BACKEND_EXTRAS | D8_COMPANION_EXTRAS | D13_FAVORITE_EXTRAS
     }
     extra = sorted(
         _op_id(m, p) for m, p, _ in _operations(d6_openapi) if (m, _loose(p)) not in known
@@ -794,6 +803,19 @@ def test_no_operation_outside_spec(d6_openapi: dict) -> None:
 )
 def test_d8_companion_operation_exists(d6_openapi: dict, method: str, path: str) -> None:
     assert method.lower() in d6_openapi["paths"].get(path, {}), f"{method} {path} missing"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    sorted(D13_FAVORITE_EXTRAS),
+    ids=[_op_id(m, p) for m, p in sorted(D13_FAVORITE_EXTRAS)],
+)
+def test_d13_favorite_operation_exists_and_needs_a_user(
+    d6_openapi: dict, method: str, path: str
+) -> None:
+    operation = d6_openapi["paths"].get(path, {}).get(method.lower())
+    assert operation is not None, f"{method} {path} missing"
+    assert operation.get("security"), f"{method} {path} must require a token"
 
 
 def test_operation_ids_are_unique(d6_openapi: dict) -> None:
@@ -984,6 +1006,8 @@ SPEC_EVENT_LIST_ITEM_KEYS = frozenset(
 # Keys added after the SPEC examples (FIX3 part C): where an event comes from.
 ADDED_EVENT_SUMMARY_KEYS = frozenset({"source", "rawCategory"})
 ADDED_EVENT_DETAIL_KEYS = ADDED_EVENT_SUMMARY_KEYS | {"officialUrl", "organizer"}
+# D13: the caller's heart, on the list item and the detail only (not on EventSummary).
+ADDED_EVENT_FAVORITE_KEYS = frozenset({"isFavorite"})
 # SPEC §3.3 example keys.
 SPEC_EVENT_DETAIL_KEYS = (SPEC_EVENT_LIST_ITEM_KEYS - {"distance"}) | {
     "address",
@@ -1031,7 +1055,7 @@ def test_event_list_runtime_item_keys_match_spec(
     d6_client: TestClient, d6_events: _FakeSupabase
 ) -> None:
     items = d6_client.get("/api/events?lat=37.5582&lng=126.9370").json()["items"]
-    expected = set(SPEC_EVENT_LIST_ITEM_KEYS | ADDED_EVENT_SUMMARY_KEYS)
+    expected = set(SPEC_EVENT_LIST_ITEM_KEYS | ADDED_EVENT_SUMMARY_KEYS | ADDED_EVENT_FAVORITE_KEYS)
     assert [set(item) for item in items] == [expected] * 2
 
 
@@ -1048,7 +1072,7 @@ def test_event_detail_runtime_keys_match_spec(
 ) -> None:
     body = d6_client.get("/api/events/1").json()
     assert (set(body), _snake_keys(body), body["missionCount"]) == (
-        set(SPEC_EVENT_DETAIL_KEYS | ADDED_EVENT_DETAIL_KEYS),
+        set(SPEC_EVENT_DETAIL_KEYS | ADDED_EVENT_DETAIL_KEYS | ADDED_EVENT_FAVORITE_KEYS),
         [],
         2,
     )

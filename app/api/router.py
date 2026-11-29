@@ -19,6 +19,7 @@ from app.api.routes import health
 OPTIONAL_ROUTE_MODULES: tuple[str, ...] = (
     "auth",
     "events",
+    "favorites",
     "companions",
     "companion_comments",
     "companion_chat",
