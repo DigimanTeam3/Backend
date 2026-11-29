@@ -976,7 +976,7 @@ def test_demo_login_runtime_json_is_login_response(d6_client: TestClient) -> Non
     assert shape == (
         201,
         ["accessToken", "expiresAt", "user"],
-        ["displayName", "id", "pictureUrl"],
+        ["avatarEmoji", "displayName", "id", "pictureUrl"],
         True,
     )
 
@@ -2603,3 +2603,19 @@ def test_sdd_path_is_ignored_by_repository_rules_alone(entry: str) -> None:
 def test_service_plan_stays_tracked(d6_tracked_files: list[str]) -> None:
     """The SDD ignore rules must not be so broad that they drop the legitimate doc."""
     assert "docs/SERVICE_PLAN.md" in d6_tracked_files
+
+
+def test_user_summary_schema_only_gains_nullable_keys_in_order() -> None:
+    """D18: `pictureUrl`, `avatarEmoji`, `bio` follow `id`, `nickname`; none is required."""
+    from app.schemas.companion import UserSummary
+
+    schema = UserSummary.model_json_schema(by_alias=True)
+    assert list(schema["properties"]) == ["id", "nickname", "pictureUrl", "avatarEmoji", "bio"]
+    assert schema["required"] == ["id", "nickname"]
+    assert UserSummary(id=1, nickname="n").model_dump(by_alias=True) == {
+        "id": 1,
+        "nickname": "n",
+        "pictureUrl": None,
+        "avatarEmoji": None,
+        "bio": None,
+    }

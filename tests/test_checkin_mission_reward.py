@@ -1049,6 +1049,7 @@ PROFILE_KEYS = {
     "profileImage",
     "provider",
     "createdAt",
+    "avatarEmoji",
 }
 SUMMARY_KEYS = {
     "participatedCount",
@@ -3485,6 +3486,7 @@ def test_get_me(api: TestClient, fake: FakeSupabase, world: World) -> None:
         "profileImage": "https://profile.line-scdn.net/hana",
         "provider": "demo",
         "createdAt": to_kst_iso(fake.one("users", id=USER_ME)["created_at"]),
+        "avatarEmoji": None,
     }
     assert set(response.json()) == PROFILE_KEYS
     # R21 replaces R13: a valid token whose user row is gone is 401, not 404 USER_NOT_FOUND.
@@ -3508,6 +3510,7 @@ def test_patch_me_updates_only_sent_keys(api: TestClient, fake: FakeSupabase, wo
         "profileImage": before["picture_url"],
         "provider": before["provider"],
         "createdAt": to_kst_iso(before["created_at"]),
+        "avatarEmoji": None,
     }
     (entry,) = fake.entries("update", "users")
     assert set(entry["values"]) == {"display_name", "language", "updated_at"}
@@ -3570,6 +3573,7 @@ def test_patch_me_empty_body_and_missing_user(
         "profileImage": before["picture_url"],
         "provider": before["provider"],
         "createdAt": to_kst_iso(before["created_at"]),
+        "avatarEmoji": None,
     }
     assert fake.writes() == []
     assert fake.one("users", id=USER_ME) == before
@@ -3581,6 +3585,144 @@ def test_patch_me_empty_body_and_missing_user(
     assert fake.writes() == []
     null_first = api.patch("/api/me", json={"displayName": None}, headers=auth(USER_MISSING))
     assert_error(null_first, 400, "VALIDATION_ERROR", field="displayName")
+
+
+# --- D18 emoji avatar ------------------------------------------------------
+
+PROFILE_ORDER = [
+    "id",
+    "displayName",
+    "pictureUrl",
+    "bio",
+    "language",
+    "nickname",
+    "profileImage",
+    "provider",
+    "createdAt",
+    "avatarEmoji",
+]
+FAMILY = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+ENGLAND = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+
+
+def test_avatar_emoji_column_comes_from_migration_0011() -> None:
+    column = SCHEMA["users"].columns["avatar_emoji"]
+    assert column.sql_type == "VARCHAR" and column.length == 16
+    assert not column.not_null
+
+
+def test_avatar_emoji_is_the_last_profile_key_and_null_by_default(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    got = api.get("/api/me", headers=auth(USER_ME))
+    assert got.status_code == 200, got.text
+    assert list(got.json()) == PROFILE_ORDER
+    assert got.json()["avatarEmoji"] is None
+    patched = api.patch("/api/me", json={"avatarEmoji": "\U0001f600"}, headers=auth(USER_ME))
+    assert patched.status_code == 200, patched.text
+    assert list(patched.json()) == PROFILE_ORDER
+    assert patched.json()["avatarEmoji"] == "\U0001f600"
+    assert list(api.get("/api/me", headers=auth(USER_ME)).json()) == PROFILE_ORDER
+
+
+@pytest.mark.parametrize(
+    "emoji",
+    ["\U0001f600", "\U0001f44d\U0001f3fd", FAMILY, "\U0001f1f0\U0001f1f7", "\u2764\ufe0f", ENGLAND],
+    ids=["face", "skin-tone", "zwj-family", "flag", "heart-vs16", "tag-flag"],
+)
+def test_patch_me_stores_a_valid_avatar_emoji(
+    api: TestClient, fake: FakeSupabase, world: World, emoji: str
+) -> None:
+    before = copy.deepcopy(fake.one("users", id=USER_ME))
+    response = api.patch("/api/me", json={"avatarEmoji": emoji}, headers=auth(USER_ME))
+    assert response.status_code == 200, response.text
+    assert response.json()["avatarEmoji"] == emoji
+    after = fake.one("users", id=USER_ME)
+    assert after["avatar_emoji"] == emoji
+    (entry,) = fake.entries("update", "users")
+    assert set(entry["values"]) == {"avatar_emoji", "updated_at"}
+    # The picture stays: the server stores both and clears neither.
+    assert after["picture_url"] == before["picture_url"] == "https://profile.line-scdn.net/hana"
+    assert response.json()["pictureUrl"] == response.json()["profileImage"] == before["picture_url"]
+
+
+def test_patch_me_trims_the_avatar_emoji(api: TestClient, fake: FakeSupabase, world: World) -> None:
+    response = api.patch("/api/me", json={"avatarEmoji": "  \U0001f600\n"}, headers=auth(USER_ME))
+    assert response.status_code == 200, response.text
+    assert response.json()["avatarEmoji"] == "\U0001f600"
+    assert fake.one("users", id=USER_ME)["avatar_emoji"] == "\U0001f600"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "a",
+        "\U0001f600a",
+        "\U0001f600 \U0001f600",
+        "",
+        "   ",
+        "\u200d",
+        "\ufe0f",
+        "\U0001f600" * 17,
+        "1\ufe0f\u20e3",
+        "\U0001f3fd",
+        "\U0001f1f0",
+        "\uac00",
+        "\U0001f600\u3000\U0001f600",
+        "<b>",
+    ],
+    ids=[
+        "ascii",
+        "emoji-ascii",
+        "inner-space",
+        "empty",
+        "blank",
+        "lone-zwj",
+        "lone-vs16",
+        "17-code-points",
+        "keycap",
+        "lone-skin-tone",
+        "lone-regional-indicator",
+        "hangul",
+        "ideographic-space",
+        "markup",
+    ],
+)
+def test_patch_me_rejects_an_invalid_avatar_emoji(
+    api: TestClient, fake: FakeSupabase, world: World, bad: str
+) -> None:
+    response = api.patch("/api/me", json={"avatarEmoji": bad}, headers=auth(USER_ME))
+    assert_error(response, 400, "VALIDATION_ERROR", field="avatarEmoji")
+    assert fake.writes() == []
+
+
+def test_patch_me_rejects_a_non_string_avatar_emoji(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    response = api.patch("/api/me", json={"avatarEmoji": 7}, headers=auth(USER_ME))
+    assert_error(response, 400, "VALIDATION_ERROR", field="avatarEmoji")
+    assert fake.writes() == []
+
+
+def test_patch_me_avatar_emoji_null_removes_and_missing_key_keeps(
+    api: TestClient, fake: FakeSupabase, world: World
+) -> None:
+    headers = auth(USER_ME)
+    cat = api.patch("/api/me", json={"avatarEmoji": "\U0001f431"}, headers=headers)
+    assert cat.status_code == 200, cat.text
+    # Another field, no avatarEmoji key: the emoji stays.
+    kept = api.patch("/api/me", json={"bio": "new bio"}, headers=headers)
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["avatarEmoji"] == "\U0001f431"
+    assert fake.one("users", id=USER_ME)["avatar_emoji"] == "\U0001f431"
+    assert api.patch("/api/me", json={}, headers=headers).json()["avatarEmoji"] == "\U0001f431"
+    # Setting or clearing the picture does not touch the emoji either.
+    no_picture = api.patch("/api/me", json={"pictureUrl": None}, headers=headers)
+    assert no_picture.json()["avatarEmoji"] == "\U0001f431"
+    removed = api.patch("/api/me", json={"avatarEmoji": None}, headers=headers)
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["avatarEmoji"] is None
+    assert fake.one("users", id=USER_ME)["avatar_emoji"] is None
 
 
 # ==========================================================================
@@ -4300,7 +4442,7 @@ OLD_MY_COMPANION_ORDER = [
     "isAuthor",
     "event",
 ]
-NEW_PROFILE_KEYS = {"nickname", "profileImage", "provider", "createdAt"}
+NEW_PROFILE_KEYS = {"nickname", "profileImage", "provider", "createdAt", "avatarEmoji"}
 NEW_SUMMARY_KEYS = {
     "participatedEventCount",
     "verifiedEventCount",
@@ -4412,6 +4554,7 @@ def test_compat_get_me_has_frontend_profile_keys(api: TestClient, fake: FakeSupa
         "profileImage": "https://profile.line-scdn.net/line-user",
         "provider": "line",
         "createdAt": "2026-11-01T18:30:00+09:00",
+        "avatarEmoji": None,
     }
     assert_old_keys_first(line.json(), OLD_PROFILE_ORDER, NEW_PROFILE_KEYS)
 
@@ -4449,6 +4592,7 @@ def test_compat_patch_me_response_has_frontend_profile_keys(
         "provider": "line",
         # created_at is not touched by the update; updated_at is not returned.
         "createdAt": "2026-11-01T18:30:00+09:00",
+        "avatarEmoji": None,
     }
     assert_old_keys_first(renamed.json(), OLD_PROFILE_ORDER, NEW_PROFILE_KEYS)
 

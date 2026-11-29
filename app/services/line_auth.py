@@ -7,7 +7,8 @@ Flow for `POST /api/auth/line`:
 4. Here: code + code_verifier -> tokens, id_token verified by LINE and checked
    locally (iss, aud, nonce, sub), user found or created by `line_user_id`, service JWT
    issued. An existing user's display_name/picture_url are never overwritten by a login,
-   because users edit them through `PATCH /api/me`.
+   because users edit them through `PATCH /api/me`. The one write to an existing user is
+   the picture of the id_token when the stored `picture_url` is null or blank (D18).
 
 The user's identity comes only from the verified id_token payload. Tokens, codes,
 the channel secret and LINE response bodies are never logged or put in an error.
@@ -27,6 +28,7 @@ from supabase import Client
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.core.security import create_access_token
+from app.core.time import to_kst_iso, utcnow
 from app.schemas.auth import (
     AuthorizeUrlResponse,
     AuthUser,
@@ -47,7 +49,7 @@ LINE_SCOPE = "profile openid"
 DEFAULT_LINE_DISPLAY_NAME = "LINE User"
 DISPLAY_NAME_MAX = 50
 HTTP_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
-USER_COLUMNS = "id,display_name,picture_url"
+USER_COLUMNS = "id,display_name,picture_url,avatar_emoji"
 UNIQUE_VIOLATION = "23505"
 
 _LOGIN_FAILED_MESSAGE = "LINE login failed"
@@ -250,15 +252,41 @@ def _find_line_user(db: Client, line_user_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _fill_missing_picture(db: Client, user: dict[str, Any], profile: LineProfile) -> dict[str, Any]:
+    """Store the LINE picture when the user has none; a stored picture is never replaced.
+
+    The sign-in does not depend on this write: when it fails, the stored row is answered.
+    """
+    picture = (profile.picture_url or "").strip()
+    stored = user.get("picture_url")
+    if not picture or (isinstance(stored, str) and stored.strip()):
+        return user
+    try:
+        (
+            db.table("users")
+            .update({"picture_url": picture, "updated_at": to_kst_iso(utcnow())})
+            .eq("id", user["id"])
+            .execute()
+        )
+    except Exception as exc:  # noqa: BLE001 - a picture must never cost the sign-in
+        # Only the error type: neither the URL nor a response body belongs in the log.
+        logger.warning(
+            "LINE picture not stored for user %s (%s)", user.get("id"), type(exc).__name__
+        )
+        return user
+    return {**user, "picture_url": picture}
+
+
 def get_or_create_line_user(db: Client, profile: LineProfile) -> dict[str, Any]:
     """Return the user for this LINE `sub`, creating it on the first login.
 
-    An existing row is used unchanged. A concurrent first login loses the insert
-    race with a unique violation (`23505`) and then reads the winner's row.
+    An existing row keeps its display name and its picture; only an empty picture is
+    filled from LINE. A concurrent first login loses the insert race with a unique
+    violation (`23505`) and then reads the winner's row.
     """
     existing = _find_line_user(db, profile.line_user_id)
     if existing is not None:
-        return existing
+        return _fill_missing_picture(db, existing, profile)
     try:
         result = (
             db.table("users")
@@ -302,6 +330,7 @@ def build_login_response(user: dict[str, Any]) -> LoginResponse:
             id=user_id,
             display_name=user.get("display_name") or DEFAULT_LINE_DISPLAY_NAME,
             picture_url=user.get("picture_url"),
+            avatar_emoji=user.get("avatar_emoji") or None,
         ),
     )
 

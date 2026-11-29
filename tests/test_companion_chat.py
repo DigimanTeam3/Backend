@@ -235,7 +235,13 @@ def test_member_can_post_and_read(client: TestClient, user_id: int) -> None:
     assert set(body) == {"id", "postId", "sender", "content", "createdAt", "isMine"}
     assert body["postId"] == POST
     assert body["content"] == "hello"
-    assert body["sender"] == {"id": user_id, "nickname": f"user{user_id}"}
+    assert body["sender"] == {
+        "id": user_id,
+        "nickname": f"user{user_id}",
+        "pictureUrl": None,
+        "avatarEmoji": None,
+        "bio": None,
+    }
     assert body["isMine"] is True
     assert body["createdAt"].endswith("+09:00")
 
@@ -386,3 +392,42 @@ def test_route_is_mounted_once(app) -> None:
     assert methods == ["GET", "POST"]
     operations = app.openapi()["paths"]["/api/companions/{postId}/messages"]
     assert sorted(operations) == ["get", "post"]
+
+
+# --- D18: the sender's picture; never a bio ------------------------------------------------
+
+
+def test_sender_carries_the_picture_but_never_the_bio(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    for row in fake.tables["users"]:
+        if row["id"] == MEMBER:
+            row.update(picture_url="https://profile.line-scdn.net/member", bio="멤버 소개")
+        if row["id"] == AUTHOR:
+            row.update(picture_url="  ", bio="")
+    expected = {
+        "id": MEMBER,
+        "nickname": f"user{MEMBER}",
+        "pictureUrl": "https://profile.line-scdn.net/member",
+        "avatarEmoji": None,
+        "bio": None,
+    }
+
+    sent = send(client, MEMBER, "hello")
+    assert sent.status_code == 201, sent.text
+    assert list(sent.json()["sender"]) == ["id", "nickname", "pictureUrl", "avatarEmoji", "bio"]
+    assert sent.json()["sender"] == expected
+    assert send(client, AUTHOR, "hi").json()["sender"]["pictureUrl"] is None
+
+    listing = client.get(url(), headers=auth(AUTHOR))
+    assert listing.json()["items"][0]["sender"] == expected
+    assert "멤버 소개" not in listing.text
+
+
+def test_sender_carries_the_emoji_avatar(client: TestClient, fake: FakeSupabase) -> None:
+    for row in fake.tables["users"]:
+        if row["id"] == MEMBER:
+            row["avatar_emoji"] = "🦊"
+
+    assert send(client, MEMBER, "hello").json()["sender"]["avatarEmoji"] == "🦊"
+    assert send(client, AUTHOR, "hi").json()["sender"]["avatarEmoji"] is None

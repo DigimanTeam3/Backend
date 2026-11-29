@@ -195,6 +195,15 @@ def assert_error(response, status: int, code: str, field: str | None = None) -> 
     return body
 
 
+OTHER_SUMMARY = {
+    "id": OTHER,
+    "nickname": "Other",
+    "pictureUrl": None,
+    "avatarEmoji": None,
+    "bio": None,
+}
+
+
 def post_comment(client: TestClient, content: str, user: int = OTHER, post_id: int = POST):
     return client.post(url(post_id), json={"content": content}, headers=auth(user))
 
@@ -241,7 +250,7 @@ def test_list_is_public_oldest_first_and_not_mine_without_token(client: TestClie
     assert all(item["isMine"] is False for item in body["items"])
     item = body["items"][0]
     assert set(item) == {"id", "postId", "author", "content", "createdAt", "isMine"}
-    assert item["author"] == {"id": OTHER, "nickname": "Other"}
+    assert item["author"] == OTHER_SUMMARY
     assert item["postId"] == POST
     assert item["createdAt"].endswith("+09:00")
 
@@ -294,7 +303,7 @@ def test_create_returns_201_with_trimmed_content(client: TestClient, fake: FakeS
     body = response.json()
     assert body["content"] == "안녕하세요, 같이 가요!"
     assert body["postId"] == POST
-    assert body["author"] == {"id": OTHER, "nickname": "Other"}
+    assert body["author"] == OTHER_SUMMARY
     assert body["isMine"] is True
     assert body["createdAt"].endswith("+09:00")
     assert fake.tables["companion_comments"][0]["content"] == "안녕하세요, 같이 가요!"
@@ -403,7 +412,7 @@ def test_author_edits_own_comment(client: TestClient, fake: FakeSupabase) -> Non
     assert body["content"] == "after edit"
     assert body["id"] == comment["id"]
     assert body["postId"] == POST
-    assert body["author"] == {"id": OTHER, "nickname": "Other"}
+    assert body["author"] == OTHER_SUMMARY
     assert body["isMine"] is True
     assert body["createdAt"] == comment["createdAt"]
     assert set(body) == set(comment)
@@ -487,3 +496,67 @@ def test_edit_rejects_missing_content(client: TestClient) -> None:
 
 def test_edit_rejects_bad_comment_id(client: TestClient) -> None:
     assert_error(patch_comment(client, 0, "y"), 400, "VALIDATION_ERROR", "commentId")
+
+
+# --- D18: the author's picture; never a bio ------------------------------------------------
+
+
+def _set_profile(fake: FakeSupabase, user_id: int, **columns: Any) -> None:
+    for row in fake.tables["users"]:
+        if row["id"] == user_id:
+            row.update(columns)
+
+
+def test_comment_author_carries_the_picture_but_never_the_bio(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    _set_profile(fake, OTHER, picture_url="https://profile.line-scdn.net/other", bio="내 소개")
+    expected = {**OTHER_SUMMARY, "pictureUrl": "https://profile.line-scdn.net/other"}
+
+    created = post_comment(client, "hello")
+    assert created.status_code == 201, created.text
+    assert list(created.json()["author"]) == ["id", "nickname", "pictureUrl", "avatarEmoji", "bio"]
+    assert created.json()["author"] == expected
+
+    # The picture is only for signed-in viewers (owner's decision, 11/29 16:23).
+    for headers, seen in (({}, {**expected, "pictureUrl": None}), (auth(OTHER), expected)):
+        listing = client.get(url(POST), headers=headers)
+        assert listing.json()["items"][0]["author"] == seen
+        assert "내 소개" not in listing.text
+    assert "profile.line-scdn.net" not in client.get(url(POST)).text
+
+    edited = patch_comment(client, created.json()["id"], "edited")
+    assert edited.json()["author"] == expected
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_comment_author_blank_picture_is_null(
+    client: TestClient, fake: FakeSupabase, blank: str
+) -> None:
+    _set_profile(fake, OTHER, picture_url=blank, bio=blank)
+    assert post_ok(client, "hello")["author"] == OTHER_SUMMARY
+
+
+def test_comment_author_carries_the_emoji_avatar(client: TestClient, fake: FakeSupabase) -> None:
+    _set_profile(fake, OTHER, avatar_emoji="🦊")
+
+    created = post_comment(client, "hello")
+
+    assert created.json()["author"] == {**OTHER_SUMMARY, "avatarEmoji": "🦊"}
+    assert client.get(url(POST)).json()["items"][0]["author"]["avatarEmoji"] == "🦊"
+
+
+def test_comment_list_shows_the_picture_to_any_signed_in_viewer(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    picture = "https://profile.line-scdn.net/other"
+    _set_profile(fake, OTHER, picture_url=picture, avatar_emoji="🦊")
+    assert post_comment(client, "hello").status_code == 201
+    viewer = next(row for row in fake.tables["users"] if row["id"] != OTHER)
+    viewer["provider"] = "demo"  # a guest is signed in like anyone else
+
+    signed_in = client.get(url(POST), headers=auth(viewer["id"])).json()["items"][0]["author"]
+    anonymous = client.get(url(POST)).json()["items"][0]["author"]
+
+    assert (signed_in["pictureUrl"], signed_in["avatarEmoji"]) == (picture, "🦊")
+    assert (anonymous["pictureUrl"], anonymous["avatarEmoji"]) == (None, "🦊")

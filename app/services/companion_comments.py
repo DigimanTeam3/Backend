@@ -11,13 +11,13 @@ from supabase import Client
 
 from app.core.exceptions import AppError
 from app.core.time import parse_datetime, to_kst_iso
-from app.schemas.companion import UserSummary
 from app.schemas.companion_comment import (
     CompanionComment,
     CompanionCommentCreate,
     CompanionCommentList,
     CompanionCommentUpdate,
 )
+from app.services.companions import _user_summary
 
 TABLE = "companion_comments"
 
@@ -48,11 +48,10 @@ def _users_by_id(db: Client, user_ids: set[int]) -> dict[int, dict[str, Any]]:
 def _to_model(
     row: dict[str, Any], users: dict[int, dict[str, Any]], user_id: int | None
 ) -> CompanionComment:
-    author = users.get(row["author_id"], {})
     return CompanionComment(
         id=row["id"],
         post_id=row["post_id"],
-        author=UserSummary(id=row["author_id"], nickname=author.get("display_name") or ""),
+        author=_user_summary(users, row["author_id"], with_picture=user_id is not None),
         content=row["content"],
         created_at=to_kst_iso(row["created_at"]),
         is_mine=user_id is not None and row["author_id"] == user_id,

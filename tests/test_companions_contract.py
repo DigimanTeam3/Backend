@@ -478,6 +478,18 @@ def iso(dt: datetime) -> str:
     return dt.isoformat()
 
 
+def user_summary(user_id: int, **profile: Any) -> dict[str, Any]:
+    """`UserSummary` on the wire: a user without a picture, an emoji or a bio."""
+    return {
+        "id": user_id,
+        "nickname": NICKNAMES[user_id],
+        "pictureUrl": None,
+        "avatarEmoji": None,
+        "bio": None,
+        **profile,
+    }
+
+
 def make_fake() -> FakeSupabase:
     fake = FakeSupabase()
     for user_id, nickname in NICKNAMES.items():
@@ -801,7 +813,7 @@ def test_list_is_public_and_returns_event_and_page(client: TestClient, fake: Fak
     assert item == {
         "id": post_id,
         "eventId": ONGOING,
-        "author": {"id": AUTHOR, "nickname": NICKNAMES[AUTHOR]},
+        "author": user_summary(AUTHOR),
         "intro": "한 줄 소개",
         "meetAt": to_kst_iso(post["meet_at"]),
         "capacity": 3,
@@ -956,7 +968,7 @@ def test_create_returns_detail_with_author_on_seat_1a(
 
     assert body["id"] == post["id"]
     assert body["eventId"] == ONGOING
-    assert body["author"] == {"id": AUTHOR, "nickname": NICKNAMES[AUTHOR]}
+    assert body["author"] == user_summary(AUTHOR)
     assert body["intro"] == "신촌역 2번 출구에서 만나요"
     assert body["meetAt"] == to_kst_iso(meet_at)
     assert body["meetAt"].endswith("+09:00")
@@ -968,7 +980,7 @@ def test_create_returns_detail_with_author_on_seat_1a(
     assert body["event"]["startDate"].endswith("+09:00")
     (seat,) = body["members"]
     assert set(seat) == {"user", "seat", "joinedAt", "isMe"}
-    assert seat["user"] == {"id": AUTHOR, "nickname": NICKNAMES[AUTHOR]}
+    assert seat["user"] == user_summary(AUTHOR)
     assert (seat["seat"], seat["isMe"]) == ("1A", True)
     assert seat["joinedAt"] == to_kst_iso(member["joined_at"])
     assert seat["joinedAt"].endswith("+09:00")
@@ -1472,7 +1484,7 @@ def test_requests_are_visible_only_to_the_author(client: TestClient, fake: FakeS
     assert request_statuses(author_view) == [(C, "REJECTED"), (D, "PENDING")]
     for item in author_view["requests"]:
         assert set(item) == {"id", "user", "status", "createdAt"}
-        assert item["user"] == {"id": item["user"]["id"], "nickname": NICKNAMES[item["user"]["id"]]}
+        assert item["user"] == user_summary(item["user"]["id"])
         assert item["createdAt"].endswith("+09:00")
 
     requester_view = detail(client, post_id, D)
@@ -1602,3 +1614,124 @@ def test_meet_at_must_be_an_iso_datetime_string(client: TestClient, meet_at: Any
 
 def test_intro_rejects_unicode_line_separator(client: TestClient) -> None:
     assert_error(create(client, intro="첫 줄 둘째 줄"), 400, "VALIDATION_ERROR", "intro")
+
+
+# --- D18: picture and bio of companions ----------------------------------------------------
+
+USER_SUMMARY_KEYS = ["id", "nickname", "pictureUrl", "avatarEmoji", "bio"]
+PICTURES = {AUTHOR: "https://profile.line-scdn.net/author", B: "https://profile.line-scdn.net/b"}
+BIOS = {AUTHOR: "작성자 소개", B: "멤버 소개", C: "신청자 소개"}
+
+
+def _give_profiles(fake: FakeSupabase) -> None:
+    for row in fake.tables["users"]:
+        if row["id"] in PICTURES:
+            row["picture_url"] = PICTURES[row["id"]]
+        if row["id"] in BIOS:
+            row["bio"] = BIOS[row["id"]]
+
+
+def _post_with_member_and_request(client: TestClient, fake: FakeSupabase) -> int:
+    post_id = create_ok(client, capacity=4)["id"]
+    accept(client, post_id, request_ok(client, post_id, B))
+    request_ok(client, post_id, C)
+    _give_profiles(fake)
+    return post_id
+
+
+def test_detail_carries_picture_and_bio_of_author_members_and_requests(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    post_id = _post_with_member_and_request(client, fake)
+
+    body = detail(client, post_id, AUTHOR)
+
+    assert list(body["author"]) == USER_SUMMARY_KEYS
+    assert body["author"] == user_summary(AUTHOR, pictureUrl=PICTURES[AUTHOR], bio=BIOS[AUTHOR])
+    assert [list(seat["user"]) for seat in body["members"]] == [USER_SUMMARY_KEYS] * 2
+    assert [seat["user"] for seat in body["members"]] == [
+        user_summary(AUTHOR, pictureUrl=PICTURES[AUTHOR], bio=BIOS[AUTHOR]),
+        user_summary(B, pictureUrl=PICTURES[B], bio=BIOS[B]),
+    ]
+    (request,) = body["requests"]
+    assert list(request["user"]) == USER_SUMMARY_KEYS
+    assert request["user"] == user_summary(C, bio=BIOS[C])
+
+
+def test_detail_needs_a_sign_in_so_a_bio_is_never_public(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    post_id = _post_with_member_and_request(client, fake)
+
+    response = client.get(f"/api/companions/{post_id}")
+
+    assert_error(response, 401, "UNAUTHORIZED")
+    assert BIOS[AUTHOR] not in response.text
+
+
+@pytest.mark.parametrize("user", [None, AUTHOR, D])
+def test_list_carries_the_picture_but_never_a_bio(
+    client: TestClient, fake: FakeSupabase, user: int | None
+) -> None:
+    _post_with_member_and_request(client, fake)
+    for row in fake.tables["users"]:
+        if row["id"] == D:
+            row["provider"] = "demo"  # a guest is signed in like anyone else
+
+    response = list_posts(client, user=user)
+
+    assert response.status_code == 200, response.text
+    (item,) = response.json()["items"]
+    assert list(item["author"]) == USER_SUMMARY_KEYS
+    # The picture is only for signed-in viewers (owner's decision, 11/29 16:23).
+    picture = PICTURES[AUTHOR] if user is not None else None
+    assert item["author"] == user_summary(AUTHOR, pictureUrl=picture)
+    if user is None:
+        assert PICTURES[AUTHOR] not in response.text
+    assert not any(bio in response.text for bio in BIOS.values())
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_picture_and_bio_are_null(client: TestClient, fake: FakeSupabase, blank: str) -> None:
+    post_id = create_ok(client)["id"]
+    for row in fake.tables["users"]:
+        row["picture_url"] = blank
+        row["bio"] = blank
+
+    body = detail(client, post_id, AUTHOR)
+
+    assert body["author"] == user_summary(AUTHOR)
+    assert body["members"][0]["user"] == user_summary(AUTHOR)
+    (item,) = list_posts(client).json()["items"]
+    assert item["author"] == user_summary(AUTHOR)
+
+
+def test_emoji_avatar_is_carried_wherever_the_picture_is(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    post_id = _post_with_member_and_request(client, fake)
+    emoji = {AUTHOR: "🦊", B: "👍🏽", C: "🇰🇷"}
+    for row in fake.tables["users"]:
+        row["avatar_emoji"] = emoji.get(row["id"], "  ")
+
+    body = detail(client, post_id, AUTHOR)
+
+    # Both are answered: the client shows the emoji instead of the picture.
+    assert body["author"] == user_summary(
+        AUTHOR, pictureUrl=PICTURES[AUTHOR], avatarEmoji="🦊", bio=BIOS[AUTHOR]
+    )
+    assert [seat["user"]["avatarEmoji"] for seat in body["members"]] == ["🦊", "👍🏽"]
+    assert body["requests"][0]["user"]["avatarEmoji"] == "🇰🇷"
+    (item,) = list_posts(client, user=D).json()["items"]
+    assert item["author"] == user_summary(AUTHOR, pictureUrl=PICTURES[AUTHOR], avatarEmoji="🦊")
+    # Without a sign-in the picture is withheld; the emoji, which the user chose, is not.
+    (item,) = list_posts(client).json()["items"]
+    assert item["author"] == user_summary(AUTHOR, avatarEmoji="🦊")
+
+
+def test_blank_emoji_avatar_is_null(client: TestClient, fake: FakeSupabase) -> None:
+    post_id = create_ok(client)["id"]
+    for row in fake.tables["users"]:
+        row["avatar_emoji"] = "  "
+
+    assert detail(client, post_id, AUTHOR)["author"] == user_summary(AUTHOR)

@@ -215,6 +215,8 @@ class UserProfile(CamelModel):
     # A plain string, so an unexpected stored value cannot turn `/me` into a 500.
     provider: str
     created_at: str
+    # D18: one emoji the client shows instead of the picture when it is set. Last key.
+    avatar_emoji: str | None = None
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "UserProfile":
@@ -228,6 +230,7 @@ class UserProfile(CamelModel):
             profile_image=row.get("picture_url"),
             provider=row["provider"],
             created_at=to_kst_iso(row["created_at"]),
+            avatar_emoji=row.get("avatar_emoji") or None,
         )
 
 
@@ -238,6 +241,8 @@ class UserProfileUpdate(CamelModel):
     bio: str | None = Field(None, max_length=300)
     picture_url: str | None = None
     language: Literal["ja", "ko"] | None = None
+    # One emoji, or `null` to remove it; a missing key keeps it. Checked by the route.
+    avatar_emoji: str | None = None
 
 
 class MySummary(CamelModel):

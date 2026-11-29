@@ -68,8 +68,14 @@ class CompanionPostCreate(CamelModel):
 class UserSummary(CamelModel):
     """Only a display name is shared between users (`nickname` = `users.display_name`)."""
 
+    # D18. The docstring above is the schema description in the OpenAPI document and is kept
+    # as it was. `bio` is filled only in the post detail, which needs a sign-in; it is null
+    # everywhere else. `avatar_emoji`, when set, is shown instead of the picture.
     id: int
     nickname: str
+    picture_url: str | None = None
+    avatar_emoji: str | None = None
+    bio: str | None = None
 
 
 class EventSummary(CamelModel):

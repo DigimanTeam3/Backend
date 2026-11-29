@@ -47,10 +47,15 @@ class AuthUser(CamelModel):
     id: int
     display_name: str
     picture_url: str | None = None
+    # D18: one emoji the client shows instead of the picture when it is set. Last key.
+    avatar_emoji: str | None = None
 
 
 class LoginResponse(CamelModel):
     """`{ accessToken, expiresAt (KST +09:00), user: { id, displayName, pictureUrl } }`."""
+
+    # D18: `user` also carries `avatarEmoji` as its last key (the docstring is the schema
+    # description in the OpenAPI document and is kept as it was).
 
     access_token: str
     expires_at: str

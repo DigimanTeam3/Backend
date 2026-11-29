@@ -151,9 +151,33 @@ def _status_of(post: dict[str, Any], member_count: int, now: datetime) -> Compan
 # --- Builders: rows -> response models -----------------------------------------------------
 
 
-def _user_summary(users: dict[int, dict[str, Any]], user_id: int) -> UserSummary:
+def _text_or_none(value: Any) -> str | None:
+    """A blank or missing text column is null on the wire."""
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def _user_summary(
+    users: dict[int, dict[str, Any]],
+    user_id: int,
+    *,
+    with_bio: bool = False,
+    with_picture: bool = True,
+) -> UserSummary:
+    """`with_bio` is set only by the post detail, which needs a sign-in.
+
+    `with_picture` is false for a viewer who is not signed in: a picture is shown only to
+    signed-in viewers. The emoji, which the user chose to be seen, is always answered.
+    """
     user = users.get(user_id, {})
-    return UserSummary(id=user_id, nickname=user.get("display_name") or "")
+    return UserSummary(
+        id=user_id,
+        nickname=user.get("display_name") or "",
+        picture_url=_text_or_none(user.get("picture_url")) if with_picture else None,
+        avatar_emoji=_text_or_none(user.get("avatar_emoji")),
+        bio=_text_or_none(user.get("bio")) if with_bio else None,
+    )
 
 
 def _event_summary(event: dict[str, Any]) -> EventSummary:
@@ -182,7 +206,7 @@ def _summary_fields(
     return {
         "id": post["id"],
         "event_id": post["event_id"],
-        "author": _user_summary(users, post["author_id"]),
+        "author": _user_summary(users, post["author_id"], with_picture=user_id is not None),
         "intro": post["intro"],
         "meet_at": to_kst_iso(post["meet_at"]),
         "capacity": post["capacity"],
@@ -218,7 +242,7 @@ def _build_detail(db: Client, post_id: int, user_id: int) -> CompanionPostDetail
     members.sort(key=lambda row: SEATS.index(row["seat"]))
     member_models = [
         CompanionMember(
-            user=_user_summary(users, row["user_id"]),
+            user=_user_summary(users, row["user_id"], with_bio=True),
             seat=row["seat"],
             joined_at=to_kst_iso(row["joined_at"]),
             is_me=row["user_id"] == user_id,
@@ -232,7 +256,7 @@ def _build_detail(db: Client, post_id: int, user_id: int) -> CompanionPostDetail
         request_models = [
             CompanionRequestItem(
                 id=row["id"],
-                user=_user_summary(users, row["user_id"]),
+                user=_user_summary(users, row["user_id"], with_bio=True),
                 status=row["status"],
                 created_at=to_kst_iso(row["created_at"]),
             )
@@ -248,8 +272,10 @@ def _build_detail(db: Client, post_id: int, user_id: int) -> CompanionPostDetail
             created_at=to_kst_iso(my_request["created_at"]),
         )
 
+    fields = _summary_fields(post, users, len(members), my_request, user_id, utcnow())
+    fields["author"] = _user_summary(users, post["author_id"], with_bio=True)
     return CompanionPostDetail(
-        **_summary_fields(post, users, len(members), my_request, user_id, utcnow()),
+        **fields,
         event=_event_summary(event),
         members=member_models,
         my_request=my_request_model,
