@@ -49,7 +49,7 @@ LINE_SCOPE = "profile openid"
 DEFAULT_LINE_DISPLAY_NAME = "LINE User"
 DISPLAY_NAME_MAX = 50
 HTTP_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
-USER_COLUMNS = "id,display_name,picture_url"
+USER_COLUMNS = "id,display_name,picture_url,avatar_emoji"
 UNIQUE_VIOLATION = "23505"
 
 _LOGIN_FAILED_MESSAGE = "LINE login failed"
@@ -330,6 +330,7 @@ def build_login_response(user: dict[str, Any]) -> LoginResponse:
             id=user_id,
             display_name=user.get("display_name") or DEFAULT_LINE_DISPLAY_NAME,
             picture_url=user.get("picture_url"),
+            avatar_emoji=user.get("avatar_emoji") or None,
         ),
     )
 

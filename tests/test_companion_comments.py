@@ -533,3 +533,12 @@ def test_comment_author_blank_picture_is_null(
 ) -> None:
     _set_profile(fake, OTHER, picture_url=blank, bio=blank)
     assert post_ok(client, "hello")["author"] == OTHER_SUMMARY
+
+
+def test_comment_author_carries_the_emoji_avatar(client: TestClient, fake: FakeSupabase) -> None:
+    _set_profile(fake, OTHER, avatar_emoji="🦊")
+
+    created = post_comment(client, "hello")
+
+    assert created.json()["author"] == {**OTHER_SUMMARY, "avatarEmoji": "🦊"}
+    assert client.get(url(POST)).json()["items"][0]["author"]["avatarEmoji"] == "🦊"

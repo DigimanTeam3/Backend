@@ -1697,3 +1697,31 @@ def test_blank_picture_and_bio_are_null(client: TestClient, fake: FakeSupabase, 
     assert body["members"][0]["user"] == user_summary(AUTHOR)
     (item,) = list_posts(client).json()["items"]
     assert item["author"] == user_summary(AUTHOR)
+
+
+def test_emoji_avatar_is_carried_wherever_the_picture_is(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    post_id = _post_with_member_and_request(client, fake)
+    emoji = {AUTHOR: "🦊", B: "👍🏽", C: "🇰🇷"}
+    for row in fake.tables["users"]:
+        row["avatar_emoji"] = emoji.get(row["id"], "  ")
+
+    body = detail(client, post_id, AUTHOR)
+
+    # Both are answered: the client shows the emoji instead of the picture.
+    assert body["author"] == user_summary(
+        AUTHOR, pictureUrl=PICTURES[AUTHOR], avatarEmoji="🦊", bio=BIOS[AUTHOR]
+    )
+    assert [seat["user"]["avatarEmoji"] for seat in body["members"]] == ["🦊", "👍🏽"]
+    assert body["requests"][0]["user"]["avatarEmoji"] == "🇰🇷"
+    (item,) = list_posts(client).json()["items"]
+    assert item["author"] == user_summary(AUTHOR, pictureUrl=PICTURES[AUTHOR], avatarEmoji="🦊")
+
+
+def test_blank_emoji_avatar_is_null(client: TestClient, fake: FakeSupabase) -> None:
+    post_id = create_ok(client)["id"]
+    for row in fake.tables["users"]:
+        row["avatar_emoji"] = "  "
+
+    assert detail(client, post_id, AUTHOR)["author"] == user_summary(AUTHOR)

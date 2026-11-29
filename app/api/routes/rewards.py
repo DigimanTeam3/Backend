@@ -11,6 +11,7 @@ from fastapi import APIRouter, Path, Query
 from postgrest.exceptions import APIError
 from supabase import Client
 
+from app.core.emoji import normalize_avatar_emoji
 from app.core.exceptions import AppError
 from app.core.security import CurrentUser
 from app.core.time import to_kst_iso, utcnow
@@ -139,6 +140,15 @@ def patch_me(body: UserProfileUpdate, user_id: CurrentUser, supabase: SupabaseDe
         raise AppError(
             400, "VALIDATION_ERROR", "pictureUrl: must be an https URL", field="pictureUrl"
         )
+    # D18: null removes the emoji; a string must be one emoji and is stored trimmed. The
+    # picture is left alone either way: clients show the emoji instead of it when both exist.
+    if changes.get("avatar_emoji") is not None:
+        avatar_emoji = normalize_avatar_emoji(changes["avatar_emoji"])
+        if avatar_emoji is None:
+            raise AppError(
+                400, "VALIDATION_ERROR", "avatarEmoji: must be one emoji", field="avatarEmoji"
+            )
+        changes["avatar_emoji"] = avatar_emoji
 
     row = _get_user_row(supabase, user_id)
     # R22: an empty body writes nothing, not even updated_at; it returns the current row.

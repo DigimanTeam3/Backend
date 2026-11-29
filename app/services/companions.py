@@ -167,6 +167,7 @@ def _user_summary(
         id=user_id,
         nickname=user.get("display_name") or "",
         picture_url=_text_or_none(user.get("picture_url")),
+        avatar_emoji=_text_or_none(user.get("avatar_emoji")),
         bio=_text_or_none(user.get("bio")) if with_bio else None,
     )
 

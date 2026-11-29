@@ -422,3 +422,12 @@ def test_sender_carries_the_picture_but_never_the_bio(
     listing = client.get(url(), headers=auth(AUTHOR))
     assert listing.json()["items"][0]["sender"] == expected
     assert "멤버 소개" not in listing.text
+
+
+def test_sender_carries_the_emoji_avatar(client: TestClient, fake: FakeSupabase) -> None:
+    for row in fake.tables["users"]:
+        if row["id"] == MEMBER:
+            row["avatar_emoji"] = "🦊"
+
+    assert send(client, MEMBER, "hello").json()["sender"]["avatarEmoji"] == "🦊"
+    assert send(client, AUTHOR, "hi").json()["sender"]["avatarEmoji"] is None

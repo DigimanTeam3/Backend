@@ -976,7 +976,7 @@ def test_demo_login_runtime_json_is_login_response(d6_client: TestClient) -> Non
     assert shape == (
         201,
         ["accessToken", "expiresAt", "user"],
-        ["displayName", "id", "pictureUrl"],
+        ["avatarEmoji", "displayName", "id", "pictureUrl"],
         True,
     )
 

@@ -88,7 +88,7 @@ DETAIL_KEYS = SUMMARY_KEYS | {
 }
 DETAIL_KEYS |= FAVORITE_KEYS | ORGANIZER_KEYS
 LOGIN_KEYS = {"accessToken", "expiresAt", "user"}
-LOGIN_USER_KEYS = {"id", "displayName", "pictureUrl"}
+LOGIN_USER_KEYS = {"id", "displayName", "pictureUrl", "avatarEmoji"}
 
 
 # --------------------------------------------------------------------------
@@ -427,7 +427,7 @@ EVENT_COLUMNS = {
 }  # fmt: skip
 USER_COLUMNS = {
     "id", "provider", "line_user_id", "email", "display_name", "picture_url", "bio",
-    "language", "is_admin", "created_at", "updated_at",
+    "language", "is_admin", "created_at", "updated_at", "avatar_emoji",
 }  # fmt: skip
 COMPANION_COLUMNS = {
     "id", "event_id", "author_id", "intro", "meet_at", "capacity", "created_at", "updated_at",
@@ -1642,6 +1642,7 @@ def test_line_login_keeps_a_profile_edited_after_signup(
         "id": first.json()["user"]["id"],
         "displayName": "Edited Name",
         "pictureUrl": edited,
+        "avatarEmoji": None,
     }
     assert row["display_name"] == "Edited Name" and row["picture_url"] == edited
 
@@ -1678,7 +1679,12 @@ def test_line_login_concurrent_first_login_reads_the_winning_row(
     assert response.status_code == 200, response.text
     body = response.json()
     assert _assert_login_response(body) == 41
-    assert body["user"] == {"id": 41, "displayName": "Winner", "pictureUrl": None}
+    assert body["user"] == {
+        "id": 41,
+        "displayName": "Winner",
+        "pictureUrl": None,
+        "avatarEmoji": None,
+    }
     assert len(_users_with_sub(fake_db, "U-line-user-1")) == 1
     assert [q["op"] for q in fake_db.queries_for("users")] == ["select", "insert", "select"]
 
@@ -2224,3 +2230,31 @@ def test_detail_serves_official_url_only_for_http_addresses(
     body = client.get("/api/events/9").json()
     assert body["officialUrl"] == served
     assert set(body) == DETAIL_KEYS
+
+
+# --- D18: the emoji avatar in the sign-in answers ------------------------------------------
+
+
+def test_login_user_carries_the_emoji_avatar_as_its_last_key(
+    client: TestClient, fake_db: _FakeSupabase, line: _LineMock
+) -> None:
+    first = client.post("/api/auth/line", json=_line_body())
+    assert first.status_code == 200, first.text
+    assert list(first.json()["user"]) == ["id", "displayName", "pictureUrl", "avatarEmoji"]
+    assert first.json()["user"]["avatarEmoji"] is None
+    (row,) = fake_db.tables["users"]
+    row["avatar_emoji"] = "🦊"  # as PATCH /api/me would
+
+    second = client.post("/api/auth/line", json=_line_body(code="second-code"))
+
+    assert second.status_code == 200, second.text
+    assert second.json()["user"]["avatarEmoji"] == "🦊"
+    assert second.json()["user"]["pictureUrl"] == row["picture_url"]  # neither clears the other
+
+
+def test_demo_login_user_has_a_null_emoji_avatar_as_its_last_key(client: TestClient) -> None:
+    response = client.post("/api/auth/demo-login")
+
+    assert response.status_code == 201, response.text
+    assert list(response.json()["user"]) == ["id", "displayName", "pictureUrl", "avatarEmoji"]
+    assert response.json()["user"]["avatarEmoji"] is None
