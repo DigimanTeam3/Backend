@@ -5,6 +5,7 @@ The model and the database are faked: nothing here reaches OpenAI or Supabase.
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -13,9 +14,10 @@ from typing import Any
 import pytest
 
 from app.core.config import get_settings
+from app.core.mapping import SEOUL_GU_TO_AREA
 from app.core.time import KST
 from pipelines import run_seed, seoul_ingest, translate_details
-from pipelines.translate_details import Unit, batches, parse_answer
+from pipelines.translate_details import Unit, batches, check_answer, parse_answer
 from tests.test_rpc_idempotency import _FakeSupabase
 
 NOW = datetime(2026, 11, 29, 12, 0, tzinfo=KST)
@@ -26,7 +28,11 @@ Responder = Callable[[list[dict[str, Any]]], Any]
 
 
 def _ja(item: dict[str, Any]) -> str:
-    return f"訳{item['id']}"
+    """A stand-in translation: Hangul becomes katakana; digits, URLs and length are kept."""
+    text = item["text"]
+    for gu, ja in translate_details.SEOUL_DISTRICTS_JA.items():
+        text = text.replace(gu, ja)
+    return "訳" + re.sub("[\uac00-\ud7a3]", "ア", text)
 
 
 class FakeModel:
@@ -204,8 +210,8 @@ def test_answers_with_hangul_blank_unknown_id_or_over_length() -> None:
     batch = [
         Unit(1, "fee", "무료", [1], (0, "")),
         Unit(2, "fee", "유료", [2], (0, "")),
-        Unit(3, "address", "주소", [3], (0, "")),
-        Unit(4, "description", "설명", [4], (0, "")),
+        Unit(3, "address", "주" * 300, [3], (0, "")),
+        Unit(4, "description", "설" * 2500, [4], (0, "")),
     ]
     answer = {
         "items": [
@@ -217,8 +223,10 @@ def test_answers_with_hangul_blank_unknown_id_or_over_length() -> None:
             {"id": True, "ja": "真"},
         ]
     }
-    accepted = parse_answer(json.dumps(answer, ensure_ascii=False), batch)
-    assert accepted == {3: "ア" * 500, 4: "イ" * 6000}
+    parsed = parse_answer(json.dumps(answer, ensure_ascii=False), batch)
+    assert parsed is not None
+    assert parsed.accepted == {3: "ア" * 500, 4: "イ" * 6000}
+    assert parsed.refused == {1: "hangul", 2: "missing"}
     assert parse_answer("not json", batch) is None
     assert parse_answer(json.dumps({"rows": []}), batch) is None
 
@@ -243,7 +251,151 @@ def test_a_refused_translation_leaves_the_field_null() -> None:
     for event in (hangul, blank, unknown):
         assert _row(db, event["id"])["fee_ja"] is None
     assert run.per_field["fee"].refused == 3 and run.per_field["fee"].rows_written == 0
+    assert run.per_field["fee"].reasons == {
+        "hangul": 1, "digits": 0, "url": 0, "district": 0, "length": 0, "missing": 2,
+    }  # fmt: skip
     assert run.failed_calls == 0
+
+
+# ---- an answer must belong to its text ---------------------------------------------
+@pytest.mark.parametrize(
+    ("source", "answer", "reason"),
+    [
+        ("성인 5,000원", "大人5,000ウォン", None),
+        ("성인 5,000원", "大人5000ウォン", None),  # thousands separators ignored
+        ("성인 5000원", "大人５，０００ウォン", None),  # full-width digits and comma
+        ("09:00~18:00 (월 휴관)", "9:00〜18:00（月曜休館）", None),  # leading zero
+        ("2026.11.29 ~ 12.05", "2026年11月29日〜12月5日", None),
+        ("문의 02-120", "お問い合わせ 02-120", None),
+        ("성인 5,000원", "大人5,000ウォン 予約 02-1234-5678", "digits"),  # added phone
+        ("서울 중구 을지로 281", "大人5,000ウォン", "digits"),  # a fee under an address id
+        ("상세: https://yeyak.seoul.go.kr/a?b=1", "詳細: https://yeyak.seoul.go.kr/a?b=1", None),
+        ("상세 안내 참조", "詳細は https://evil.example/ を参照", "url"),
+        ("홈페이지 www.example.com 참조", "サイト www.example.org 参照", "url"),
+        ("무료", "無料", None),  # very short source
+        ("월", "月曜日", None),
+        ("현장에서 선착순으로 접수합니다. " * 10, "受付", "length"),  # too short
+        ("무료", "無料" + "。" * 40, "length"),  # too long
+        ("무료", "無料（현장）", "hangul"),
+    ],
+)
+def test_check_answer(source: str, answer: str, reason: str | None) -> None:
+    assert check_answer(source, answer) == reason
+
+
+@pytest.mark.parametrize(
+    ("source", "answer", "reason"),
+    [
+        ("서울 광진구 능동로 216", "ソウル特別市広津区陵洞路216", None),
+        ("서울 광진구 능동로 216", "ソウル特別市光進区陵洞路216", "district"),  # seen live
+        ("서울특별시 종로구 세종대로 175", "ソウル特別市鍾路区世宗大路175", None),
+        ("서울특별시 종로구 세종대로 175", "ソウル特別市鐘路区世宗大路175", None),
+        ("서울 중구 을지로 281", "ソウル特別市中区乙支路281", None),
+        ("서울 동대문구 을지로 281", "ソウル特別市中区乙支路281", "district"),
+        ("서울 마포구 와우산로 94 (서대문구 경계)", "ソウル麻浦区臥牛山路94（西大門区境界）", None),
+        ("서울 마포구 와우산로 94 (서대문구 경계)", "ソウル麻浦区臥牛山路94（境界）", "district"),
+        ("경기 과천시 광명로 313", "京畿道果川市光明路313", None),  # no Seoul district
+    ],
+)
+def test_check_answer_district_for_addresses(source: str, answer: str, reason: str | None) -> None:
+    assert check_answer(source, answer, field_name="address") == reason
+
+
+def test_the_district_rule_is_only_for_addresses_and_the_table_is_complete() -> None:
+    assert check_answer("광진구 주민 무료", "住民無料", field_name="fee") is None
+    table = translate_details.SEOUL_DISTRICTS_JA
+    assert len(table) == 25 and table["광진구"] == "広津区"
+    assert set(table) == set(SEOUL_GU_TO_AREA)
+    for gu, ja in table.items():
+        assert f"{gu}={ja}" in translate_details._INSTRUCTIONS
+
+
+def test_a_wrong_district_leaves_the_address_empty() -> None:
+    db = _FakeSupabase()
+    event = _event(db, address="서울 광진구 능동로 216")
+    run = _run(
+        db,
+        FakeModel(lambda items: {"items": [{"id": items[0]["id"], "ja": "ソウル光進区陵洞路216"}]}),
+    )
+    assert _row(db, event["id"])["address_ja"] is None
+    assert run.per_field["address"].reasons["district"] == 1
+
+
+def test_a_swapped_answer_in_a_mixed_call_is_refused() -> None:
+    db = _FakeSupabase()
+    event = _event(db, address="서울 중구 을지로 281", fee="성인 5,000원")
+
+    def respond(items: list[dict[str, Any]]) -> Any:
+        by_field = {i["field"]: i["id"] for i in items}
+        return {
+            "items": [
+                {"id": by_field["address"], "ja": "大人5,000ウォン"},
+                {"id": by_field["fee"], "ja": "ソウル特別市中区乙支路281"},
+            ]
+        }
+
+    run = _run(db, FakeModel(respond))
+    row = _row(db, event["id"])
+    assert row["address_ja"] is None and row["fee_ja"] is None
+    assert run.total("refused") == 2
+    assert run.per_field["address"].reasons["digits"] == 1
+    assert run.per_field["fee"].reasons["digits"] == 1
+
+
+# ---- writes only where still empty --------------------------------------------------
+def test_a_ja_filled_between_read_and_write_is_not_overwritten() -> None:
+    db = _FakeSupabase()
+    kept = _event(db, fee="무료")
+    filled = _event(db, fee="무료")
+    model = FakeModel()
+    plain = model.respond
+
+    def respond(items: list[dict[str, Any]]) -> Any:
+        (row,) = [r for r in db.tables["events"] if r["id"] == filled["id"]]
+        row["fee_ja"] = "手入力の料金"  # someone fills it while the model answers
+        return plain(items)
+
+    model.respond = respond
+    run = _run(db, model)
+    assert _row(db, filled["id"])["fee_ja"] == "手入力の料金"
+    assert _row(db, kept["id"])["fee_ja"] == "訳アア"
+    assert run.per_field["fee"].rows_written == 1 and run.per_field["fee"].rows_skipped == 1
+
+
+def test_a_row_whose_source_changed_is_left_out() -> None:
+    db = _FakeSupabase()
+    same = _event(db, hours="오전 10시~오후 6시")
+    changed = _event(db, hours="오전 10시~오후 6시")
+    model = FakeModel()
+    plain = model.respond
+
+    def respond(items: list[dict[str, Any]]) -> Any:
+        (row,) = [r for r in db.tables["events"] if r["id"] == changed["id"]]
+        row["hours"] = "오전 11시~오후 5시"
+        return plain(items)
+
+    model.respond = respond
+    run = _run(db, model)
+    assert _row(db, changed["id"])["hours_ja"] is None
+    assert _row(db, same["id"])["hours_ja"]
+    assert run.per_field["hours"].rows_written == 1 and run.per_field["hours"].rows_skipped == 1
+
+
+def test_a_whitespace_only_ja_is_still_filled_and_the_update_is_guarded() -> None:
+    db = _FakeSupabase()
+    event = _event(db, fee="무료", fee_ja="  ")
+    _run(db, FakeModel())
+    assert _row(db, event["id"])["fee_ja"] == "訳アア"
+    (update,) = [w for w in db.writes if w["op"] == "update"]
+    assert {"op": "eq", "negated": False, "on": {"fee_ja": "  "}} in update["filters"]
+
+
+def test_the_update_requires_a_null_ja() -> None:
+    db = _FakeSupabase()
+    _event(db, fee="무료")
+    _run(db, FakeModel())
+    (update,) = [w for w in db.writes if w["op"] == "update"]
+    assert {"op": "is", "negated": False, "on": {"fee_ja": "null"}} in update["filters"]
 
 
 # ---- failures -----------------------------------------------------------------------
@@ -341,13 +493,17 @@ def test_dry_run_calls_the_model_writes_nothing_and_reports(
     assert data["dry_run"] is True and data["sources"] == list(SOURCES)
     assert data["per_field"]["address"] == {
         "texts": 1, "copied": 0, "sent": 1, "translated": 1, "refused": 0,
-        "failed": 0, "rows": 2, "rows_written": 0,
+        "failed": 0, "rows": 2, "rows_written": 0, "rows_skipped": 0,
+        "reasons": {
+            "hangul": 0, "digits": 0, "url": 0, "district": 0, "length": 0, "missing": 0,
+        },
     }  # fmt: skip
     assert data["per_field"]["hours"]["copied"] == 1
     out = capsys.readouterr().out.strip().splitlines()
     assert out[-1] == (
         "detail translation (dry run): texts=3 copied=1 sent=2 translated=2 refused=0 "
-        "failed=0 pending=0 rows_written=0 calls=1 failed_calls=0 dry_run=true"
+        "failed=0 pending=0 rows_written=0 calls=1 failed_calls=0 "
+        "hangul=0 digits=0 url=0 district=0 length=0 missing=0 dry_run=true"
     )
 
 
