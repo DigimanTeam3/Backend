@@ -332,6 +332,12 @@ _UNIQUE_INDEX_RE = re.compile(
     r"\(([^)]*)\)(?:\s+WHERE\s+(.+))?$",
     re.I | re.S,
 )
+# One column per statement, as 0010 writes it: `ALTER TABLE events ADD COLUMN name TYPE ...`.
+_ADD_COLUMN_RE = re.compile(
+    r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:public\.)?(\w+)\s+"
+    r"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?(.+)$",
+    re.I | re.S,
+)
 _TABLE_CONSTRAINTS = frozenset({"CONSTRAINT", "UNIQUE", "PRIMARY", "CHECK", "FOREIGN", "EXCLUDE"})
 
 
@@ -387,6 +393,13 @@ def _parse_schema(sql: str, tables: dict[str, _Table]) -> None:
             for item in _split_top_level(statement[open_index + 1 : close]):
                 _parse_table_item(table, item)
             tables[table.name] = table
+            continue
+        added = _ADD_COLUMN_RE.match(statement)
+        if added:
+            table = tables[added.group(1).lower()]
+            name = added.group(2).split()[0].lower()
+            if name not in table.columns:  # IF NOT EXISTS: a second run changes nothing
+                _parse_table_item(table, added.group(2).strip())
             continue
         index = _UNIQUE_INDEX_RE.match(statement)
         if index:

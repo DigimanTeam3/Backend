@@ -123,6 +123,7 @@ D8_COMPANION_EXTRAS = frozenset(
         ("GET", "/api/companions/{postId}/comments"),
         ("POST", "/api/companions/{postId}/comments"),
         ("DELETE", "/api/companions/{postId}/comments/{commentId}"),
+        ("PATCH", "/api/companions/{postId}/comments/{commentId}"),  # D17: edit a comment
         ("GET", "/api/companions/{postId}/messages"),
         ("POST", "/api/companions/{postId}/messages"),
     }
@@ -1008,6 +1009,8 @@ ADDED_EVENT_SUMMARY_KEYS = frozenset({"source", "rawCategory"})
 ADDED_EVENT_DETAIL_KEYS = ADDED_EVENT_SUMMARY_KEYS | {"officialUrl", "organizer"}
 # D13: the caller's heart, on the list item and the detail only (not on EventSummary).
 ADDED_EVENT_FAVORITE_KEYS = frozenset({"isFavorite"})
+# D16: the organizer on the list item too, and its Japanese form on both.
+ADDED_EVENT_ORGANIZER_KEYS = frozenset({"organizer", "organizerJa"})
 # SPEC §3.3 example keys.
 SPEC_EVENT_DETAIL_KEYS = (SPEC_EVENT_LIST_ITEM_KEYS - {"distance"}) | {
     "address",
@@ -1055,7 +1058,12 @@ def test_event_list_runtime_item_keys_match_spec(
     d6_client: TestClient, d6_events: _FakeSupabase
 ) -> None:
     items = d6_client.get("/api/events?lat=37.5582&lng=126.9370").json()["items"]
-    expected = set(SPEC_EVENT_LIST_ITEM_KEYS | ADDED_EVENT_SUMMARY_KEYS | ADDED_EVENT_FAVORITE_KEYS)
+    expected = set(
+        SPEC_EVENT_LIST_ITEM_KEYS
+        | ADDED_EVENT_SUMMARY_KEYS
+        | ADDED_EVENT_FAVORITE_KEYS
+        | ADDED_EVENT_ORGANIZER_KEYS
+    )
     assert [set(item) for item in items] == [expected] * 2
 
 
@@ -1072,7 +1080,12 @@ def test_event_detail_runtime_keys_match_spec(
 ) -> None:
     body = d6_client.get("/api/events/1").json()
     assert (set(body), _snake_keys(body), body["missionCount"]) == (
-        set(SPEC_EVENT_DETAIL_KEYS | ADDED_EVENT_DETAIL_KEYS | ADDED_EVENT_FAVORITE_KEYS),
+        set(
+            SPEC_EVENT_DETAIL_KEYS
+            | ADDED_EVENT_DETAIL_KEYS
+            | ADDED_EVENT_FAVORITE_KEYS
+            | ADDED_EVENT_ORGANIZER_KEYS
+        ),
         [],
         2,
     )

@@ -88,6 +88,7 @@ def list_favorites(db: Client, user_id: int, page: int, size: int) -> PageRespon
             **event_service._summary_fields(events[event_id], counts.get(event_id, 0)),
             distance=None,
             is_favorite=True,
+            **event_service.organizer_fields(events[event_id]),
         )
         for event_id in ids
         if event_id in events

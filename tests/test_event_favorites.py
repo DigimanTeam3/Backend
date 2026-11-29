@@ -302,6 +302,23 @@ def test_my_favorites_items_are_event_list_items(client: TestClient, db: _FakeSu
     assert mine == {**same, "distance": None}
 
 
+def test_my_favorites_items_carry_the_organizer_last(client: TestClient, db: _FakeSupabase) -> None:
+    _event(db, 7, organizer="마포구청", organizer_ja="麻浦区庁")
+    _event(db, 8, organizer=" 기타 ", organizer_ja="その他")
+    _event(db, 9, organizer="서울시")
+    for index, event_id in enumerate((7, 8, 9)):
+        _favorite(db, USER_A, event_id, datetime.now(UTC) - timedelta(minutes=index))
+    items = client.get("/api/me/favorites", headers=_auth(USER_A)).json()["items"]
+    assert [item["id"] for item in items] == [7, 8, 9]
+    assert [(item["organizer"], item["organizerJa"]) for item in items] == [
+        ("마포구청", "麻浦区庁"),
+        (None, None),  # the placeholder is no organizer
+        ("서울시", None),  # not translated
+    ]
+    for item in items:
+        assert list(item)[-3:] == ["isFavorite", "organizer", "organizerJa"]
+
+
 def test_my_favorites_paging(client: TestClient, db: _FakeSupabase) -> None:
     base = datetime(2026, 11, 29, 1, 0, tzinfo=UTC)
     for event_id in range(1, 6):
@@ -543,7 +560,9 @@ def test_openapi_is_favorite_on_list_item_and_detail_only(openapi: dict[str, Any
     schemas = openapi["components"]["schemas"]
     for name in ("EventListItem", "EventDetail"):
         assert schemas[name]["properties"]["isFavorite"]["type"] == "boolean"
-        assert list(schemas[name]["properties"])[-1] == "isFavorite"
+    # D16 put the organizer keys after it: two on the list item, one on the detail.
+    assert list(schemas["EventListItem"]["properties"])[-3] == "isFavorite"
+    assert list(schemas["EventDetail"]["properties"])[-2] == "isFavorite"
     for name in ("app__schemas__event__EventSummary", "app__schemas__companion__EventSummary"):
         assert "isFavorite" not in schemas[name]["properties"]
 

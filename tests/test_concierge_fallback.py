@@ -120,6 +120,7 @@ EVENT_COLUMNS = {
     "address", "address_ja", "hours", "hours_ja", "is_free", "fee", "fee_ja",
     "reservation_required", "how_to_join", "how_to_join_ja", "description",
     "description_ja", "lat", "lng", "verification_radius", "image_url", "organizer",
+    "organizer_ja",
     "official_url", "source_data", "synced_at", "created_at", "updated_at",
 }  # fmt: skip
 COMPANION_COLUMNS = {

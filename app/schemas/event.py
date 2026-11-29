@@ -48,8 +48,12 @@ class EventListItem(_EventCard):
     distance: int | None = None
     source: str | None = None
     raw_category: str | None = None
-    # D13: the caller has a heart on this event; false when not signed in. Last, so no key moves.
+    # D13: the caller has a heart on this event; false when not signed in.
     is_favorite: bool = False
+    # D16: who runs the event, and its Japanese form; null for a blank name or the feeds'
+    # placeholder `기타`. After every older key, so no key moves.
+    organizer: str | None = None
+    organizer_ja: str | None = None
 
 
 class EventDetail(_EventCard):
@@ -75,6 +79,8 @@ class EventDetail(_EventCard):
     organizer: str | None = None
     # D13: the caller has a heart on this event; false when not signed in.
     is_favorite: bool = False
+    # D16: Japanese form of `organizer`; last, so no key moves.
+    organizer_ja: str | None = None
 
 
 class EventMapResponse(CamelModel):

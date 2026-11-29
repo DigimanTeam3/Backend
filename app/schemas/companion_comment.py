@@ -28,6 +28,10 @@ class CompanionCommentCreate(CamelModel):
         return value
 
 
+class CompanionCommentUpdate(CompanionCommentCreate):
+    """Body of `PATCH /companions/{postId}/comments/{commentId}`: the same rule as creating."""
+
+
 class CompanionComment(CamelModel):
     id: int
     post_id: int
