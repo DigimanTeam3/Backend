@@ -12,7 +12,8 @@ Steps, each reporting its counts:
 5. when `TOUR_API_KEY` is set: KTO TourAPI Japanese festivals in Seoul (`source='kto_tour'`)
 6. hand-checked rows from `pipelines/data/curated_events.json` (`source='curated'`)
 7. when `OPENAI_API_KEY` is set: Japanese titles for a bounded number of events
-   of every ingested source that have none
+   of every ingested source that have none, then (`pipelines.translate_details`) Japanese
+   address, hours, fee, how-to-join and description texts where those are empty
 8. LINE alerts for the events created by this run that match a saved condition
    (`pipelines.notify_new_events`; the push is skipped without
    `LINE_MESSAGING_CHANNEL_ACCESS_TOKEN`)
@@ -41,6 +42,7 @@ from pipelines import (
     seoul_ingest,
     seoul_reservation_ingest,
     tour_ingest,
+    translate_details,
 )
 from pipelines.seoul_ingest import TRANSLATE_DEFAULT_LIMIT, SeoulApiError
 
@@ -262,7 +264,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="curated rows to load (default: pipelines/data/curated_events.json)",
     )
     parser.add_argument(
-        "--skip-translate", action="store_true", help="do not translate titles to Japanese"
+        "--skip-translate",
+        action="store_true",
+        help="do not translate titles or detail texts to Japanese",
     )
     parser.add_argument(
         "--max-rows",
@@ -297,6 +301,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=TRANSLATE_DEFAULT_LIMIT,
         metavar="N",
         help=f"translate at most N events per run (default: {TRANSLATE_DEFAULT_LIMIT}; 0 = none)",
+    )
+    parser.add_argument(
+        "--translate-details-limit",
+        type=_non_negative_int,
+        default=translate_details.DEFAULT_LIMIT,
+        metavar="N",
+        help="translate at most N distinct detail texts per run "
+        f"(default: {translate_details.DEFAULT_LIMIT}; 0 = none)",
     )
     parser.add_argument(
         "--skip-notify", action="store_true", help="do not send new-event LINE alerts"
@@ -497,6 +509,27 @@ def _run(args: argparse.Namespace) -> int:
             f"ja translation: selected={counts['selected']} "
             f"translated={counts['translated']} failed={counts['failed']}"
         )
+
+    # 7b. Japanese detail texts (address, hours, fee, how to join, description), after
+    # the titles. This step never fails the run.
+    if args.skip_translate or args.translate_details_limit == 0:
+        print("ja details: skipped")
+    elif not settings.openai_api_key:
+        print("ja details: skipped (OPENAI_API_KEY is not set)")
+    elif args.dry_run:
+        print(f"ja details (dry run): would translate up to {args.translate_details_limit} texts")
+    else:
+        try:
+            details = translate_details.translate_details(
+                client,
+                translate_details.make_openai_client(settings),
+                sources=TRANSLATE_SOURCES,
+                model=settings.openai_model,
+                limit=args.translate_details_limit,
+            )
+            print(f"ja details: {details.summary(dry_run=False)}")
+        except Exception as exc:
+            _error(f"ja details failed: {_describe(exc, settings)}")
 
     # 8. New-event LINE alerts. This step never fails the run.
     if args.skip_notify:
