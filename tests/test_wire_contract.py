@@ -114,6 +114,7 @@ BACKEND_EXTRAS = frozenset({
     ("GET", "/api/health"),
     ("GET", "/api/health/db"),
     ("POST", "/api/concierge/helper"),  # Selected-event assistant extension
+    ("POST", "/api/concierge/speech"),  # D12: the concierge reply read aloud (mp3)
 })
 
 # D8 (11/26 meeting): companion comments and chat. No frontend screen or SPEC row yet.
@@ -124,6 +125,15 @@ D8_COMPANION_EXTRAS = frozenset(
         ("DELETE", "/api/companions/{postId}/comments/{commentId}"),
         ("GET", "/api/companions/{postId}/messages"),
         ("POST", "/api/companions/{postId}/messages"),
+    }
+)
+
+# D13 (owner, 2026-11-29 11:05): a heart on an event. No SPEC row yet; all three need a user.
+D13_FAVORITE_EXTRAS = frozenset(
+    {
+        ("POST", "/api/events/{eventId}/favorite"),
+        ("DELETE", "/api/events/{eventId}/favorite"),
+        ("GET", "/api/me/favorites"),
     }
 )
 
@@ -778,7 +788,7 @@ def test_spec_tier01_operation_exists(d6_openapi: dict, method: str, path: str) 
 
 def test_no_operation_outside_spec(d6_openapi: dict) -> None:
     known = {(m, _loose(p)) for m, p, _ in SPEC_TIER01 + SPEC_TIER2} | {
-        (m, _loose(p)) for m, p in BACKEND_EXTRAS | D8_COMPANION_EXTRAS
+        (m, _loose(p)) for m, p in BACKEND_EXTRAS | D8_COMPANION_EXTRAS | D13_FAVORITE_EXTRAS
     }
     extra = sorted(
         _op_id(m, p) for m, p, _ in _operations(d6_openapi) if (m, _loose(p)) not in known
@@ -793,6 +803,19 @@ def test_no_operation_outside_spec(d6_openapi: dict) -> None:
 )
 def test_d8_companion_operation_exists(d6_openapi: dict, method: str, path: str) -> None:
     assert method.lower() in d6_openapi["paths"].get(path, {}), f"{method} {path} missing"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    sorted(D13_FAVORITE_EXTRAS),
+    ids=[_op_id(m, p) for m, p in sorted(D13_FAVORITE_EXTRAS)],
+)
+def test_d13_favorite_operation_exists_and_needs_a_user(
+    d6_openapi: dict, method: str, path: str
+) -> None:
+    operation = d6_openapi["paths"].get(path, {}).get(method.lower())
+    assert operation is not None, f"{method} {path} missing"
+    assert operation.get("security"), f"{method} {path} must require a token"
 
 
 def test_operation_ids_are_unique(d6_openapi: dict) -> None:
@@ -983,6 +1006,8 @@ SPEC_EVENT_LIST_ITEM_KEYS = frozenset(
 # Keys added after the SPEC examples (FIX3 part C): where an event comes from.
 ADDED_EVENT_SUMMARY_KEYS = frozenset({"source", "rawCategory"})
 ADDED_EVENT_DETAIL_KEYS = ADDED_EVENT_SUMMARY_KEYS | {"officialUrl", "organizer"}
+# D13: the caller's heart, on the list item and the detail only (not on EventSummary).
+ADDED_EVENT_FAVORITE_KEYS = frozenset({"isFavorite"})
 # SPEC §3.3 example keys.
 SPEC_EVENT_DETAIL_KEYS = (SPEC_EVENT_LIST_ITEM_KEYS - {"distance"}) | {
     "address",
@@ -1030,7 +1055,7 @@ def test_event_list_runtime_item_keys_match_spec(
     d6_client: TestClient, d6_events: _FakeSupabase
 ) -> None:
     items = d6_client.get("/api/events?lat=37.5582&lng=126.9370").json()["items"]
-    expected = set(SPEC_EVENT_LIST_ITEM_KEYS | ADDED_EVENT_SUMMARY_KEYS)
+    expected = set(SPEC_EVENT_LIST_ITEM_KEYS | ADDED_EVENT_SUMMARY_KEYS | ADDED_EVENT_FAVORITE_KEYS)
     assert [set(item) for item in items] == [expected] * 2
 
 
@@ -1047,7 +1072,7 @@ def test_event_detail_runtime_keys_match_spec(
 ) -> None:
     body = d6_client.get("/api/events/1").json()
     assert (set(body), _snake_keys(body), body["missionCount"]) == (
-        set(SPEC_EVENT_DETAIL_KEYS | ADDED_EVENT_DETAIL_KEYS),
+        set(SPEC_EVENT_DETAIL_KEYS | ADDED_EVENT_DETAIL_KEYS | ADDED_EVENT_FAVORITE_KEYS),
         [],
         2,
     )
@@ -1819,7 +1844,7 @@ def test_frontend_error_body_matches_backend_error_model() -> None:
     fe = _fe_interface(FE_C4, FE_API_TS, "ApiErrorBody")
     schema = ApiErrorBody.model_json_schema(by_alias=True)
     fe_shape = ({k for k, f in fe.items() if not f.optional}, set(fe))
-    backend_shape = (set(schema.get("required", [])), set(schema["properties"]) - {"detail"})
+    backend_shape = (set(schema.get("required", [])), set(schema["properties"]))
     assert fe_shape == backend_shape
 
 
@@ -2419,6 +2444,7 @@ SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "supabase-api-key": re.compile("sb" + r"_(?:secret|publishable)_[A-Za-z0-9_-]{20,}"),
     "private-key": re.compile("-----BEGIN " + r"(?:[A-Z]+ )?PRIVATE KEY-----"),
     "aws-access-key": re.compile("AK" + r"IA[0-9A-Z]{16}"),
+    "elevenlabs-api-key": re.compile(r"(?<![A-Za-z0-9_-])" + "s" + r"k_[0-9a-f]{48}(?![0-9a-f])"),
 }
 MAX_SCAN_BYTES = 5 * 1024 * 1024
 
@@ -2432,6 +2458,7 @@ def test_secret_patterns_detect_synthetic_samples() -> None:
         "supabase-api-key": "sb" + "_secret_" + "Zz9" * 8,
         "private-key": "-----BEGIN " + "RSA PRIVATE KEY-----",
         "aws-access-key": "AK" + "IA" + "ABCDEFGHIJKLMNOP",
+        "elevenlabs-api-key": "s" + "k_" + "0123456789abcdef" * 3,
     }
     assert {name: bool(SECRET_PATTERNS[name].search(text)) for name, text in samples.items()} == {
         name: True for name in samples
@@ -2482,6 +2509,7 @@ def _env_example() -> dict[str, str]:
         "SEOUL_OPEN_API_KEY",
         "LINE_CHANNEL_SECRET",
         "LINE_CHANNEL_ID",
+        "ELEVENLABS_API_KEY",
     ],
 )
 def test_env_example_leaves_credential_empty(key: str) -> None:

@@ -48,6 +48,8 @@ class EventListItem(_EventCard):
     distance: int | None = None
     source: str | None = None
     raw_category: str | None = None
+    # D13: the caller has a heart on this event; false when not signed in. Last, so no key moves.
+    is_favorite: bool = False
 
 
 class EventDetail(_EventCard):
@@ -71,6 +73,8 @@ class EventDetail(_EventCard):
     raw_category: str | None = None
     official_url: str | None = None
     organizer: str | None = None
+    # D13: the caller has a heart on this event; false when not signed in.
+    is_favorite: bool = False
 
 
 class EventMapResponse(CamelModel):

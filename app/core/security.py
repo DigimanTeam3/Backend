@@ -1,6 +1,6 @@
 """Service JWT (HS256). LINE login and demo login both end by issuing this token.
 
-`CurrentUser` and `OptionalUser` resolve to the integer user id in the token and do
+`CurrentUser`, `OptionalUser` and `LenientUser` resolve to the integer user id in the token and do
 no database lookup. The secret is read at call time, never at import time, and
 neither the secret nor a token is ever logged.
 """
@@ -85,5 +85,23 @@ def get_optional_user_id(
     return decode_access_token(credentials.credentials)
 
 
+def get_lenient_user_id(request: Request) -> int | None:
+    """`GET /api/events` only (D13): any token problem means "not signed in", never a 401.
+
+    The list was public before it read a token, so a browser may send an expired or broken
+    one and must keep getting the answer it got before. The header is read here directly,
+    not through `_bearer_scheme`, so the operation gains no security entry in OpenAPI.
+    """
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        return None
+    try:
+        return decode_access_token(token)
+    except AppError:  # expired, invalid, or JWT_SECRET_KEY not configured
+        return None
+
+
 CurrentUser = Annotated[int, Depends(get_current_user_id)]
 OptionalUser = Annotated[int | None, Depends(get_optional_user_id)]
+LenientUser = Annotated[int | None, Depends(get_lenient_user_id)]

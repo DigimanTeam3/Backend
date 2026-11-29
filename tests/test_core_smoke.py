@@ -558,6 +558,7 @@ def test_optional_route_slots_cover_all_domains() -> None:
     assert set(router_module.OPTIONAL_ROUTE_MODULES) == {
         "auth",
         "events",
+        "favorites",
         "companions",
         "companion_comments",
         "companion_chat",

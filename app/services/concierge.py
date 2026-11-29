@@ -23,11 +23,12 @@ import re
 import struct
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, timedelta
 from typing import Any, Literal
 
+import httpx
 from openai import APITimeoutError, AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from pydantic import TypeAdapter
@@ -126,12 +127,14 @@ def _evict_stale(cutoff: float) -> None:
         del _rate_hits[next(iter(_rate_hits))]
 
 
-def check_rate_limit(bucket: str, client_key: str) -> None:
+def check_rate_limit(bucket: str, client_key: str, limit: int | None = None) -> None:
     """Count one request; the 11th inside the window raises `429 RATE_LIMITED`.
 
+    `limit` overrides `RATE_LIMIT_MAX_REQUESTS` for one bucket (speech allows more).
     A rejected request is not recorded, so a client is let in again as soon as its
     oldest accepted request leaves the window.
     """
+    max_requests = RATE_LIMIT_MAX_REQUESTS if limit is None else limit
     now = _monotonic()
     window = RATE_LIMIT_WINDOW_SECONDS
     cutoff = now - window
@@ -140,7 +143,7 @@ def check_rate_limit(bucket: str, client_key: str) -> None:
         hits = _rate_hits.pop(key, None) or deque()
         while hits and hits[0] <= cutoff:
             hits.popleft()
-        if len(hits) >= RATE_LIMIT_MAX_REQUESTS:
+        if len(hits) >= max_requests:
             _rate_hits[key] = hits
             retry_after = max(1, math.ceil(hits[0] + window - now))
             raise AppError(
@@ -290,6 +293,92 @@ async def _structured_completion(
     except APITimeoutError:
         raise TimeoutError("OpenAI request timed out") from None
     return _completion_content(completion)
+
+
+SPEECH_INSTRUCTIONS_JA: str = (
+    "日本語のネイティブ話者として話してください。"
+    "イベント案内カウンターの係員のように、明るく、丁寧で、落ち着いた自然な口調で。"
+)
+
+
+async def request_speech(text: str) -> bytes:
+    """Text to mp3 with the configured model and voice; text and audio stay in memory."""
+    settings = get_settings()
+    client = _openai_client()
+    try:
+        async with client:
+            result = await client.audio.speech.create(
+                model=settings.openai_tts_model,
+                voice=settings.openai_tts_voice,
+                input=text,
+                instructions=SPEECH_INSTRUCTIONS_JA,
+                response_format="mp3",
+            )
+    except APITimeoutError:
+        raise TimeoutError("OpenAI request timed out") from None
+    return result.content
+
+
+# D15: ElevenLabs text to speech, plain httpx (no SDK)
+ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+ELEVENLABS_OUTPUT_FORMAT = "mp3_44100_128"
+# The asyncio limits in `speak()` decide; this only bounds a connection that hangs.
+ELEVENLABS_HTTP_TIMEOUT = httpx.Timeout(OPENAI_TIMEOUT_SECONDS, connect=3.0)
+_PROVIDER_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+class SpeechProviderError(Exception):
+    """A non-200 answer: the HTTP status and the provider's error code, nothing else."""
+
+    def __init__(self, status: int, code: str | None) -> None:
+        super().__init__(f"status={status} code={code or '-'}")
+        self.status = status
+        self.code = code
+
+
+class NotAudioAnswer(Exception):
+    """A 200 whose content type is not `audio/*` (a proxy or a captive page, say)."""
+
+
+def _elevenlabs_client() -> httpx.AsyncClient:
+    """Test seam: tests replace this to return a client on an `httpx.MockTransport`."""
+    return httpx.AsyncClient(timeout=ELEVENLABS_HTTP_TIMEOUT)
+
+
+def _provider_error_code(response: httpx.Response) -> str | None:
+    """`detail.code`, or the older `detail.status`; only a short token, never a message."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(detail, dict):
+        return None
+    for field in ("code", "status"):
+        value = detail.get(field)
+        if isinstance(value, str) and _PROVIDER_CODE.match(value):
+            return value
+    return None
+
+
+async def request_elevenlabs_speech(text: str, model: str) -> bytes:
+    """Text to mp3 with one ElevenLabs model and the configured voice, in memory only."""
+    settings = get_settings()
+    url = ELEVENLABS_TTS_URL.format(voice_id=settings.elevenlabs_voice_id)
+    try:
+        async with _elevenlabs_client() as client:
+            response = await client.post(
+                url,
+                params={"output_format": ELEVENLABS_OUTPUT_FORMAT},
+                headers={"xi-api-key": settings.elevenlabs_api_key, "Accept": "audio/mpeg"},
+                json={"text": text, "model_id": model, "language_code": "ja"},
+            )
+    except httpx.TimeoutException:
+        raise TimeoutError("ElevenLabs request timed out") from None
+    if response.status_code != 200:
+        raise SpeechProviderError(response.status_code, _provider_error_code(response))
+    if not response.headers.get("content-type", "").strip().lower().startswith("audio/"):
+        raise NotAudioAnswer  # a failed try: the fallback is asked and nothing is cached
+    return response.content
 
 
 async def request_transcription(audio: bytes, filename: str, content_type: str) -> str:
@@ -742,6 +831,120 @@ def _audio_extension(filename: str | None, content_type: str | None) -> str | No
     return suffix if suffix in _CANONICAL_AUDIO_TYPES else None
 
 
+# --------------------------------------------------------------------------
+# D12 speech: text to mp3, with a small in-memory cache for the replay button
+# --------------------------------------------------------------------------
+
+SPEECH_CACHE_MAX_CLIPS = 64
+
+_speech_lock = threading.Lock()
+# (provider, model, voice, text) -> mp3; insertion order, so the first key is the oldest clip.
+SpeechKey = tuple[str, ...]
+_speech_cache: OrderedDict[SpeechKey, bytes] = OrderedDict()
+
+
+def _speech_cache_get(key: SpeechKey) -> bytes | None:
+    with _speech_lock:
+        return _speech_cache.get(key)
+
+
+def _speech_cache_put(key: SpeechKey, audio: bytes) -> None:
+    with _speech_lock:
+        _speech_cache[key] = audio
+        while len(_speech_cache) > SPEECH_CACHE_MAX_CLIPS:
+            _speech_cache.popitem(last=False)
+
+
+def reset_speech_cache() -> None:
+    with _speech_lock:
+        _speech_cache.clear()
+
+
+class _EmptyAudio(Exception):
+    """The provider answered, but not with mp3 bytes."""
+
+
+def _audio_or_raise(audio: Any) -> bytes:
+    if not isinstance(audio, bytes) or not audio:
+        raise _EmptyAudio
+    return audio
+
+
+def _speech_failure(exc: BaseException) -> str:
+    """The class name, plus status and code for a provider answer: never text or audio."""
+    name = type(exc).__name__
+    return f"{name} {exc}" if isinstance(exc, SpeechProviderError) else name
+
+
+def _elevenlabs_models(settings: Any) -> list[str]:
+    """The first model, then the fallback when one is set and differs from the first."""
+    primary = settings.elevenlabs_tts_model
+    fallback = settings.elevenlabs_tts_fallback_model.strip()
+    return [primary, fallback] if fallback and fallback != primary else [primary]
+
+
+async def _elevenlabs_speech(
+    text: str, models: list[str], primary_timeout: float
+) -> tuple[str, bytes]:
+    """Up to two tries; returns (model, audio). The caller's limit covers both tries.
+
+    With a second model, the first gets `primary_timeout`; any failure of the first (slow,
+    a non-200 answer, a network error, an empty body) asks the second once. Without one,
+    the first try may use the whole limit.
+    """
+    first = models[0]
+    if len(models) == 1:
+        return first, _audio_or_raise(await request_elevenlabs_speech(text, first))
+    try:
+        audio = await asyncio.wait_for(request_elevenlabs_speech(text, first), primary_timeout)
+        return first, _audio_or_raise(audio)
+    except Exception as exc:
+        logger.warning("Speech fallback to %s: %s", models[1], _speech_failure(exc))
+    return models[1], _audio_or_raise(await request_elevenlabs_speech(text, models[1]))
+
+
+async def speak(text: str) -> bytes:
+    """mp3 for `text` (already validated). Errors as `/concierge/transcribe` gives them.
+
+    `SPEECH_PROVIDER` chooses OpenAI (the default) or ElevenLabs. Neither the text, the
+    audio nor a key is logged, written to disk or stored in the database.
+    """
+    settings = get_settings()
+    if settings.speech_provider == "elevenlabs":
+        key_present = bool(settings.elevenlabs_api_key)
+        models = _elevenlabs_models(settings)
+        voice = settings.elevenlabs_voice_id
+    else:
+        key_present = bool(settings.openai_api_key)
+        models = [settings.openai_tts_model]
+        voice = settings.openai_tts_voice
+    if not key_present:
+        raise AppError(503, "OPENAI_NOT_CONFIGURED", "Speech is not configured")
+    provider = settings.speech_provider
+    for model in models:
+        cached = _speech_cache_get((provider, model, voice, text))
+        if cached is not None:
+            return cached
+    try:
+        if provider == "elevenlabs":
+            work = _elevenlabs_speech(text, models, settings.elevenlabs_primary_timeout_seconds)
+            model, audio = await asyncio.wait_for(work, OPENAI_TIMEOUT_SECONDS)
+        else:
+            model = models[0]
+            audio = _audio_or_raise(
+                await asyncio.wait_for(request_speech(text), OPENAI_TIMEOUT_SECONDS)
+            )
+    except TimeoutError:
+        raise AppError(504, "TRANSCRIBE_TIMEOUT", "Speech timed out") from None
+    except _EmptyAudio:
+        raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed") from None
+    except Exception as exc:
+        logger.warning("Speech failed: %s", _speech_failure(exc))
+        raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed") from None
+    _speech_cache_put((provider, model, voice, text), audio)
+    return audio
+
+
 async def transcribe(
     data: bytes, filename: str | None, content_type: str | None
 ) -> TranscribeResponse:
@@ -1062,17 +1265,55 @@ def _date_range(word: str, today: date) -> tuple[date, date]:
     return sunday + timedelta(days=1), sunday + timedelta(days=7)  # next_week
 
 
+def relative_date_range(text: str, today: date) -> tuple[date, date] | None:
+    """The dates of the first relative date word in `text` (`_DATE_ALIASES` order), or None.
+
+    Both paths use it: the model is not trusted with date arithmetic. Free words are
+    blanked first, so 무료한 주말 ("a boring weekend") reads as 주말 on both paths.
+    """
+    _, rest = _strip_free(text)
+    for word, aliases in _DATE_ALIASES:
+        if any(alias in rest for alias in aliases):
+            return _date_range(word, today)
+    return None
+
+
+# An explicit date: 12月5日, 5日, 12월 5일, 12/5, 12-05 (also inside 2026-12-05), in
+# half- or full-width digits.
+_EXPLICIT_DATE_RE = re.compile(
+    r"[0-9０-９]{1,4}\s*(?:月|日|월|일)|[0-9０-９]{1,2}\s*[/／\-－]\s*[0-9０-９]{1,2}"
+)
+
+
+def with_relative_dates(
+    filters: ConciergeFilters, text: str, history: list[ChatTurn], today: date
+) -> ConciergeFilters:
+    """Model path: a relative date word in the user's words replaces the model's dates.
+
+    User messages are read from the newest (the current text) back. The first with a
+    relative date word gives the dates; a newer one with an explicit date stops the walk
+    and keeps the model's dates (やっぱり12月5日 after 今週末). Assistant turns are ignored,
+    so the dates survive a clarifying question.
+    """
+    users = [turn.content for turn in history if turn.role == "user"]
+    for message in [text, *reversed(users)]:
+        found = relative_date_range(message, today)
+        if found is not None:
+            return filters.model_copy(
+                update={"date_from": found[0].isoformat(), "date_to": found[1].isoformat()}
+            )
+        if _EXPLICIT_DATE_RE.search(message):
+            return filters
+    return filters
+
+
 def fallback_filters(text: str, today: date) -> ConciergeFilters:
     """Filters built from `text` alone with alias tables; never asks a question.
 
     Free words are blanked first, so they never become keywords (see `free_requested`).
     """
     _, rest = _strip_free(text)
-    date_from = date_to = None
-    for word, aliases in _DATE_ALIASES:
-        if any(alias in rest for alias in aliases):
-            date_from, date_to = _date_range(word, today)
-            break
+    date_from, date_to = relative_date_range(text, today) or (None, None)
     for _, aliases in _DATE_ALIASES:
         for alias in sorted(aliases, key=len, reverse=True):
             rest = rest.replace(alias, " ")
@@ -1250,7 +1491,7 @@ async def answer_message(db: Client, payload: ConciergeMessageRequest) -> Concie
     try:
         extracted = await _within_budget(lambda: request_extraction(text, history, today), deadline)
         extracted = ExtractedConditions.model_validate(extracted, from_attributes=True)
-        filters = normalize_extraction(extracted)
+        filters = with_relative_dates(normalize_extraction(extracted), text, history, today)
         # A free word is never a keyword (the model may add it, or its Korean translation).
         # Whether the filter applies is decided from the user's own words (`_wants_free`).
         _, keywords = split_free_keywords(filters.keywords)
