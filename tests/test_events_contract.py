@@ -1634,15 +1634,16 @@ def test_line_login_keeps_a_profile_edited_after_signup(
     first = client.post("/api/auth/line", json=_line_body())
     assert first.status_code == 200, first.text
     (row,) = fake_db.tables["users"]
-    row.update(display_name="Edited Name", picture_url=None)  # as PATCH /api/me would
+    edited = "https://example.com/edited.png"
+    row.update(display_name="Edited Name", picture_url=edited)  # as PATCH /api/me would
     second = client.post("/api/auth/line", json=_line_body(code="second-code"))
     assert second.status_code == 200, second.text
     assert second.json()["user"] == {
         "id": first.json()["user"]["id"],
         "displayName": "Edited Name",
-        "pictureUrl": None,
+        "pictureUrl": edited,
     }
-    assert row["display_name"] == "Edited Name" and row["picture_url"] is None
+    assert row["display_name"] == "Edited Name" and row["picture_url"] == edited
 
 
 def _concurrent_winner(fake_db: _FakeSupabase, sub: str, user_id: int) -> None:
