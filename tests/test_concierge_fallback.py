@@ -5582,3 +5582,55 @@ def test_d15_openapi_is_the_same_for_both_providers(monkeypatch: pytest.MonkeyPa
     openai_doc = create_app().openapi()
     _eleven_env(monkeypatch, SPEECH_PROVIDER="elevenlabs", ELEVENLABS_API_KEY=FAKE_ELEVEN_KEY)
     assert create_app().openapi() == openai_doc
+
+
+def _not_audio(content_type: str) -> Callable[[], httpx.Response]:
+    return lambda: httpx.Response(
+        200, content=b"<html>captive portal</html>", headers={"content-type": content_type}
+    )
+
+
+@pytest.mark.parametrize(
+    "content_type", ["text/html; charset=utf-8", "application/json", "", "audiox/mpeg"]
+)
+def test_d15_a_200_that_is_not_audio_asks_the_fallback_and_is_not_cached(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    eleven: None,
+    caplog: pytest.LogCaptureFixture,
+    content_type: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    requests = _mock_eleven(
+        monkeypatch, {"eleven_v4": _not_audio(content_type), "eleven_flash_v2_5": _ok(_FLASH_MP3)}
+    )
+    response = _speak(client, {"text": "こんにちは"})
+    assert response.status_code == 200, response.text
+    assert response.content == _FLASH_MP3
+    assert len(requests) == 2
+    assert _svc()._speech_cache_get(("elevenlabs", "eleven_v4", _PIPI, "こんにちは")) is None
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "NotAudio" in logged and "captive" not in logged
+
+
+def test_d15_a_200_that_is_not_audio_from_both_is_502_and_never_cached(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None
+) -> None:
+    requests = _mock_eleven(
+        monkeypatch,
+        {"eleven_v4": _not_audio("text/html"), "eleven_flash_v2_5": _not_audio("text/html")},
+    )
+    _assert_error(_speak(client, {"text": "こんにちは"}), 502, "TRANSCRIBE_FAILED")
+    _assert_error(_speak(client, {"text": "こんにちは"}), 502, "TRANSCRIBE_FAILED")
+    assert len(requests) == 4
+    assert len(_svc()._speech_cache) == 0
+
+
+@pytest.mark.parametrize("content_type", ["audio/mpeg", "Audio/MPEG", "audio/mpeg; charset=x"])
+def test_d15_audio_content_types_are_accepted(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, eleven: None, content_type: str
+) -> None:
+    ok = lambda: httpx.Response(200, content=_ELEVEN_MP3, headers={"content-type": content_type})  # noqa: E731
+    requests = _mock_eleven(monkeypatch, {"eleven_v4": ok})
+    assert _speak(client, {"text": "こんにちは"}).content == _ELEVEN_MP3
+    assert len(requests) == 1
