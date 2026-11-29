@@ -34,12 +34,12 @@ from app.services.geo import haversine_meters
 
 SUMMARY_COLUMNS = (
     "id,title,title_ja,category,start_date,end_date,venue_name,venue_name_ja,"
-    "lat,lng,image_url,is_free,source,raw_category"
+    "lat,lng,image_url,is_free,source,raw_category,organizer,organizer_ja"
 )
 DETAIL_COLUMNS = (
     SUMMARY_COLUMNS + ",address,address_ja,hours,hours_ja,fee,fee_ja,reservation_required,"
     "how_to_join,how_to_join_ja,description,description_ja,verification_radius,"
-    "official_url,organizer"
+    "official_url"
 )
 
 FETCH_CHUNK = 1000  # Supabase's default max rows per request
@@ -57,6 +57,7 @@ MIN_DATE_YEAR = 1900
 MAX_DATE_YEAR = 9998  # keeps `dateTo + 1 day` and the KST->UTC shift inside `datetime`
 SORTS = ("date", "distance")
 PARTICIPATION_STATUSES = ("joined", "verified", "completed")
+ORGANIZER_PLACEHOLDER = "기타"  # "other": what some feeds store when they have no organizer
 
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _FLOAT_RE = re.compile(r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$")
@@ -351,6 +352,19 @@ def _summary_fields(row: dict[str, Any], companion_count: int) -> dict[str, Any]
     }
 
 
+def organizer_fields(row: dict[str, Any]) -> dict[str, str | None]:
+    """`organizer` and `organizer_ja` for the list item and the detail (D16), by one rule.
+
+    A blank name or the placeholder `기타` is no organizer: both are None. The Japanese form
+    is None when the column is empty, and never stands without the name it translates.
+    The map item and the concierge's event do not carry these keys.
+    """
+    organizer = (row.get("organizer") or "").strip()
+    if not organizer or organizer == ORGANIZER_PLACEHOLDER:
+        return {"organizer": None, "organizer_ja": None}
+    return {"organizer": organizer, "organizer_ja": (row.get("organizer_ja") or "").strip() or None}
+
+
 def _distance(row: dict[str, Any], lat: float | None, lng: float | None) -> int | None:
     if lat is None or lng is None or row.get("lat") is None or row.get("lng") is None:
         return None
@@ -438,6 +452,7 @@ def list_events(
             **_summary_fields(row, counts.get(int(row["id"]), 0)),
             distance=distance,
             is_favorite=int(row["id"]) in hearts,
+            **organizer_fields(row),
         )
         for row, distance in page_items
     ]
@@ -524,6 +539,6 @@ def get_event_detail(db: Client, event_id: int, user_id: int | None) -> EventDet
         mission_count=mission_count,
         my_participation_status=status,
         official_url=http_url(row.get("official_url")),  # never javascript:, data:, ...
-        organizer=row.get("organizer") or None,
         is_favorite=is_favorite,
+        **organizer_fields(row),
     )

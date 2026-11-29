@@ -65,7 +65,9 @@ SUMMARY_KEYS = {
 }
 # D13: the caller's heart, on the list item and the detail only (not on the map summary).
 FAVORITE_KEYS = {"isFavorite"}
-LIST_ITEM_KEYS = SUMMARY_KEYS | {"distance"} | FAVORITE_KEYS
+# D16: the organizer and its Japanese form, on the list item and the detail (not on the map).
+ORGANIZER_KEYS = {"organizer", "organizerJa"}
+LIST_ITEM_KEYS = SUMMARY_KEYS | {"distance"} | FAVORITE_KEYS | ORGANIZER_KEYS
 DETAIL_KEYS = SUMMARY_KEYS | {
     "officialUrl",
     "organizer",
@@ -84,7 +86,7 @@ DETAIL_KEYS = SUMMARY_KEYS | {
     "missionCount",
     "myParticipationStatus",
 }
-DETAIL_KEYS |= FAVORITE_KEYS
+DETAIL_KEYS |= FAVORITE_KEYS | ORGANIZER_KEYS
 LOGIN_KEYS = {"accessToken", "expiresAt", "user"}
 LOGIN_USER_KEYS = {"id", "displayName", "pictureUrl"}
 
@@ -421,7 +423,7 @@ EVENT_COLUMNS = {
     "address", "address_ja", "hours", "hours_ja", "is_free", "fee", "fee_ja",
     "reservation_required", "how_to_join", "how_to_join_ja", "description",
     "description_ja", "lat", "lng", "verification_radius", "image_url", "organizer",
-    "official_url", "source_data", "synced_at", "created_at", "updated_at",
+    "organizer_ja", "official_url", "source_data", "synced_at", "created_at", "updated_at",
 }  # fmt: skip
 USER_COLUMNS = {
     "id", "provider", "line_user_id", "email", "display_name", "picture_url", "bio",
@@ -477,6 +479,7 @@ def _event(event_id: int, now: datetime, **overrides: Any) -> dict[str, Any]:
         "verification_radius": 300,
         "image_url": None,
         "organizer": "",
+        "organizer_ja": None,
         "official_url": None,
         "source_data": {"raw": "internal"},
         "synced_at": None,
@@ -876,6 +879,8 @@ def test_list_item_values_are_camel_case_and_kst(
         "source": "seed",
         "rawCategory": "축제-문화/예술",
         "isFavorite": False,  # D13: no token
+        "organizer": None,  # D16: stored as ""
+        "organizerJa": None,
     }
     null_coords = next(i for i in body["items"] if i["id"] == 4)
     assert null_coords["lat"] is None and null_coords["lng"] is None
@@ -1403,6 +1408,7 @@ def test_detail_shape_and_values_anonymous(client: TestClient, fake_db: _FakeSup
         "officialUrl": None,
         "organizer": None,  # stored as ""
         "isFavorite": False,  # D13: no token
+        "organizerJa": None,  # D16
     }
     assert KST_ISO.match(body["startDate"])
 
@@ -2030,7 +2036,15 @@ def test_origin_keys_come_after_every_existing_key(
 ) -> None:
     _add_popup(fake_db, now)
     item = client.get("/api/events").json()["items"][0]
-    assert list(item) == [*_CARD_ORDER, "distance", "source", "rawCategory", "isFavorite"]
+    assert list(item) == [
+        *_CARD_ORDER,
+        "distance",
+        "source",
+        "rawCategory",
+        "isFavorite",
+        "organizer",
+        "organizerJa",
+    ]
     map_item = client.get("/api/events/map").json()["items"][0]
     assert list(map_item) == [*_CARD_ORDER, "source", "rawCategory"]
     detail = client.get("/api/events/9").json()
@@ -2041,6 +2055,7 @@ def test_origin_keys_come_after_every_existing_key(
         "officialUrl",
         "organizer",
         "isFavorite",
+        "organizerJa",
     ]
 
 
@@ -2060,6 +2075,104 @@ def test_origin_keys_carry_the_stored_values(
     assert detail["officialUrl"] == "https://popply.co.kr/popup/6551"
     assert detail["organizer"] == "상수리나무 아래"
     assert (detail["source"], detail["rawCategory"]) == ("popup_map_kr", "팝업/뷰티")
+
+
+# --------------------------------------------------------------------------
+# D16: organizer and organizerJa on the list item and the detail, by one rule
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stored", "stored_ja", "organizer", "organizer_ja"),
+    [
+        ("마포구청", "麻浦区庁", "마포구청", "麻浦区庁"),
+        ("마포구청", None, "마포구청", None),  # not translated yet
+        ("마포구청", "", "마포구청", None),
+        ("마포구청", "  ", "마포구청", None),
+        ("  마포구청 ", " 麻浦区庁 ", "마포구청", "麻浦区庁"),  # served trimmed
+        ("KOREC / DigiMan Team 3", "KOREC / DigiMan Team 3", "KOREC / DigiMan Team 3",
+         "KOREC / DigiMan Team 3"),
+        ("", "麻浦区庁", None, None),  # no organizer: its Japanese form is not served alone
+        ("   ", "麻浦区庁", None, None),
+        (None, "麻浦区庁", None, None),
+        ("기타", "その他", None, None),  # the feeds' placeholder "other"
+        ("  기타 ", "その他", None, None),
+        ("기타 단체", "その他の団体", "기타 단체", "その他の団体"),  # only exactly `기타`
+    ],
+)  # fmt: skip
+def test_organizer_rule_is_the_same_on_the_list_and_the_detail(
+    client: TestClient,
+    fake_db: _FakeSupabase,
+    now: datetime,
+    stored: str | None,
+    stored_ja: str | None,
+    organizer: str | None,
+    organizer_ja: str | None,
+) -> None:
+    fake_db.tables["events"].append(_event(9, now, organizer=stored, organizer_ja=stored_ja))
+    items = client.get("/api/events", params={"size": 100}).json()["items"]
+    item = next(i for i in items if i["id"] == 9)
+    detail = client.get("/api/events/9").json()
+    assert (item["organizer"], item["organizerJa"]) == (organizer, organizer_ja)
+    assert (detail["organizer"], detail["organizerJa"]) == (organizer, organizer_ja)
+
+
+def test_organizer_on_a_row_without_the_new_column_value(
+    client: TestClient, fake_db: _FakeSupabase, now: datetime
+) -> None:
+    row = _event(9, now, organizer="마포구청")
+    del row["organizer_ja"]  # PostgREST would send null; a fake row may lack the key
+    fake_db.tables["events"].append(row)
+    items = client.get("/api/events", params={"size": 100}).json()["items"]
+    item = next(i for i in items if i["id"] == 9)
+    assert (item["organizer"], item["organizerJa"]) == ("마포구청", None)
+    detail = client.get("/api/events/9").json()
+    assert (detail["organizer"], detail["organizerJa"]) == ("마포구청", None)
+
+
+def test_organizer_under_distance_sort(
+    client: TestClient, fake_db: _FakeSupabase, now: datetime
+) -> None:
+    fake_db.tables["events"].append(_event(9, now, organizer="마포구청", organizer_ja="麻浦区庁"))
+    params = {"sort": "distance", "lat": KOREC[0], "lng": KOREC[1], "size": 100}
+    items = client.get("/api/events", params=params).json()["items"]
+    item = next(i for i in items if i["id"] == 9)
+    assert (item["organizer"], item["organizerJa"]) == ("마포구청", "麻浦区庁")
+    assert list(item)[-3:] == ["isFavorite", "organizer", "organizerJa"]
+
+
+def test_map_item_has_no_organizer(
+    client: TestClient, fake_db: _FakeSupabase, now: datetime
+) -> None:
+    fake_db.tables["events"].append(_event(9, now, organizer="마포구청", organizer_ja="麻浦区庁"))
+    items = client.get("/api/events/map").json()["items"]
+    assert 9 in {item["id"] for item in items}
+    for item in items:
+        assert list(item) == [*_CARD_ORDER, "source", "rawCategory"]
+
+
+def test_organizer_is_selected_once() -> None:
+    from app.services import events as event_service
+
+    for columns in (event_service.SUMMARY_COLUMNS, event_service.DETAIL_COLUMNS):
+        names = columns.split(",")
+        assert len(names) == len(set(names))
+        assert {"organizer", "organizer_ja"} <= set(names)
+
+
+def test_openapi_organizer_keys(client: TestClient) -> None:
+    schemas = client.app.openapi()["components"]["schemas"]
+    item = schemas["EventListItem"]["properties"]
+    assert list(item)[-3:] == ["isFavorite", "organizer", "organizerJa"]
+    detail = schemas["EventDetail"]["properties"]
+    assert list(detail)[-3:] == ["organizer", "isFavorite", "organizerJa"]
+    for props, key in ((item, "organizer"), (item, "organizerJa"), (detail, "organizerJa")):
+        assert props[key]["anyOf"] == [{"type": "string"}, {"type": "null"}], key
+    assert detail["organizer"] == item["organizer"]  # the detail's own key, unchanged
+    for name in ("app__schemas__event__EventSummary", "app__schemas__companion__EventSummary"):
+        assert not ORGANIZER_KEYS & set(schemas[name]["properties"])
+    for name in ("EventListItem", "EventDetail"):
+        assert not ORGANIZER_KEYS & set(schemas[name].get("required", []))
 
 
 # --------------------------------------------------------------------------
