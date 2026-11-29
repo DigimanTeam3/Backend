@@ -28,6 +28,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, timedelta
 from typing import Any, Literal
 
+import httpx
 from openai import APITimeoutError, AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from pydantic import TypeAdapter
@@ -316,6 +317,62 @@ async def request_speech(text: str) -> bytes:
     except APITimeoutError:
         raise TimeoutError("OpenAI request timed out") from None
     return result.content
+
+
+# D15: ElevenLabs text to speech, plain httpx (no SDK)
+ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+ELEVENLABS_OUTPUT_FORMAT = "mp3_44100_128"
+# The asyncio limits in `speak()` decide; this only bounds a connection that hangs.
+ELEVENLABS_HTTP_TIMEOUT = httpx.Timeout(OPENAI_TIMEOUT_SECONDS, connect=3.0)
+_PROVIDER_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+class SpeechProviderError(Exception):
+    """A non-200 answer: the HTTP status and the provider's error code, nothing else."""
+
+    def __init__(self, status: int, code: str | None) -> None:
+        super().__init__(f"status={status} code={code or '-'}")
+        self.status = status
+        self.code = code
+
+
+def _elevenlabs_client() -> httpx.AsyncClient:
+    """Test seam: tests replace this to return a client on an `httpx.MockTransport`."""
+    return httpx.AsyncClient(timeout=ELEVENLABS_HTTP_TIMEOUT)
+
+
+def _provider_error_code(response: httpx.Response) -> str | None:
+    """`detail.code`, or the older `detail.status`; only a short token, never a message."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(detail, dict):
+        return None
+    for field in ("code", "status"):
+        value = detail.get(field)
+        if isinstance(value, str) and _PROVIDER_CODE.match(value):
+            return value
+    return None
+
+
+async def request_elevenlabs_speech(text: str, model: str) -> bytes:
+    """Text to mp3 with one ElevenLabs model and the configured voice, in memory only."""
+    settings = get_settings()
+    url = ELEVENLABS_TTS_URL.format(voice_id=settings.elevenlabs_voice_id)
+    try:
+        async with _elevenlabs_client() as client:
+            response = await client.post(
+                url,
+                params={"output_format": ELEVENLABS_OUTPUT_FORMAT},
+                headers={"xi-api-key": settings.elevenlabs_api_key, "Accept": "audio/mpeg"},
+                json={"text": text, "model_id": model, "language_code": "ja"},
+            )
+    except httpx.TimeoutException:
+        raise TimeoutError("ElevenLabs request timed out") from None
+    if response.status_code != 200:
+        raise SpeechProviderError(response.status_code, _provider_error_code(response))
+    return response.content
 
 
 async def request_transcription(audio: bytes, filename: str, content_type: str) -> str:
@@ -775,16 +832,17 @@ def _audio_extension(filename: str | None, content_type: str | None) -> str | No
 SPEECH_CACHE_MAX_CLIPS = 64
 
 _speech_lock = threading.Lock()
-# (model, voice, text) -> mp3; insertion order, so the first key is the oldest clip.
-_speech_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+# (provider, model, voice, text) -> mp3; insertion order, so the first key is the oldest clip.
+SpeechKey = tuple[str, ...]
+_speech_cache: OrderedDict[SpeechKey, bytes] = OrderedDict()
 
 
-def _speech_cache_get(key: tuple[str, str, str]) -> bytes | None:
+def _speech_cache_get(key: SpeechKey) -> bytes | None:
     with _speech_lock:
         return _speech_cache.get(key)
 
 
-def _speech_cache_put(key: tuple[str, str, str], audio: bytes) -> None:
+def _speech_cache_put(key: SpeechKey, audio: bytes) -> None:
     with _speech_lock:
         _speech_cache[key] = audio
         while len(_speech_cache) > SPEECH_CACHE_MAX_CLIPS:
@@ -796,28 +854,88 @@ def reset_speech_cache() -> None:
         _speech_cache.clear()
 
 
+class _EmptyAudio(Exception):
+    """The provider answered, but not with mp3 bytes."""
+
+
+def _audio_or_raise(audio: Any) -> bytes:
+    if not isinstance(audio, bytes) or not audio:
+        raise _EmptyAudio
+    return audio
+
+
+def _speech_failure(exc: BaseException) -> str:
+    """The class name, plus status and code for a provider answer: never text or audio."""
+    name = type(exc).__name__
+    return f"{name} {exc}" if isinstance(exc, SpeechProviderError) else name
+
+
+def _elevenlabs_models(settings: Any) -> list[str]:
+    """The first model, then the fallback when one is set and differs from the first."""
+    primary = settings.elevenlabs_tts_model
+    fallback = settings.elevenlabs_tts_fallback_model.strip()
+    return [primary, fallback] if fallback and fallback != primary else [primary]
+
+
+async def _elevenlabs_speech(
+    text: str, models: list[str], primary_timeout: float
+) -> tuple[str, bytes]:
+    """Up to two tries; returns (model, audio). The caller's limit covers both tries.
+
+    With a second model, the first gets `primary_timeout`; any failure of the first (slow,
+    a non-200 answer, a network error, an empty body) asks the second once. Without one,
+    the first try may use the whole limit.
+    """
+    first = models[0]
+    if len(models) == 1:
+        return first, _audio_or_raise(await request_elevenlabs_speech(text, first))
+    try:
+        audio = await asyncio.wait_for(request_elevenlabs_speech(text, first), primary_timeout)
+        return first, _audio_or_raise(audio)
+    except Exception as exc:
+        logger.warning("Speech fallback to %s: %s", models[1], _speech_failure(exc))
+    return models[1], _audio_or_raise(await request_elevenlabs_speech(text, models[1]))
+
+
 async def speak(text: str) -> bytes:
     """mp3 for `text` (already validated). Errors as `/concierge/transcribe` gives them.
 
-    Neither the text nor the audio is logged, written to disk or stored in the database.
+    `SPEECH_PROVIDER` chooses OpenAI (the default) or ElevenLabs. Neither the text, the
+    audio nor a key is logged, written to disk or stored in the database.
     """
     settings = get_settings()
-    if not settings.openai_api_key:
+    if settings.speech_provider == "elevenlabs":
+        key_present = bool(settings.elevenlabs_api_key)
+        models = _elevenlabs_models(settings)
+        voice = settings.elevenlabs_voice_id
+    else:
+        key_present = bool(settings.openai_api_key)
+        models = [settings.openai_tts_model]
+        voice = settings.openai_tts_voice
+    if not key_present:
         raise AppError(503, "OPENAI_NOT_CONFIGURED", "Speech is not configured")
-    key = (settings.openai_tts_model, settings.openai_tts_voice, text)
-    cached = _speech_cache_get(key)
-    if cached is not None:
-        return cached
+    provider = settings.speech_provider
+    for model in models:
+        cached = _speech_cache_get((provider, model, voice, text))
+        if cached is not None:
+            return cached
     try:
-        audio = await asyncio.wait_for(request_speech(text), OPENAI_TIMEOUT_SECONDS)
+        if provider == "elevenlabs":
+            work = _elevenlabs_speech(text, models, settings.elevenlabs_primary_timeout_seconds)
+            model, audio = await asyncio.wait_for(work, OPENAI_TIMEOUT_SECONDS)
+        else:
+            model = models[0]
+            audio = _audio_or_raise(
+                await asyncio.wait_for(request_speech(text), OPENAI_TIMEOUT_SECONDS)
+            )
     except TimeoutError:
         raise AppError(504, "TRANSCRIBE_TIMEOUT", "Speech timed out") from None
-    except Exception as exc:
-        logger.warning("Speech failed: %s", type(exc).__name__)
+    except _EmptyAudio:
         raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed") from None
-    if not isinstance(audio, bytes) or not audio:
-        raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed")
-    _speech_cache_put(key, audio)
+    except Exception as exc:
+        logger.warning("Speech failed: %s", _speech_failure(exc))
+        raise AppError(502, "TRANSCRIBE_FAILED", "Speech failed") from None
+    _speech_cache_put((provider, model, voice, text), audio)
     return audio
 
 
