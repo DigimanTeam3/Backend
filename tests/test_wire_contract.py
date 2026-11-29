@@ -123,6 +123,7 @@ D8_COMPANION_EXTRAS = frozenset(
         ("GET", "/api/companions/{postId}/comments"),
         ("POST", "/api/companions/{postId}/comments"),
         ("DELETE", "/api/companions/{postId}/comments/{commentId}"),
+        ("PATCH", "/api/companions/{postId}/comments/{commentId}"),  # D17: edit a comment
         ("GET", "/api/companions/{postId}/messages"),
         ("POST", "/api/companions/{postId}/messages"),
     }

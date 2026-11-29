@@ -1,7 +1,8 @@
-"""D8a companion comments: `GET/POST /api/companions/{postId}/comments`, `DELETE .../{commentId}`.
+"""D8a companion comments: `GET/POST /api/companions/{postId}/comments`, `DELETE .../{commentId}`;
+D17 `PATCH .../{commentId}`.
 
 Supabase is replaced by a small in-memory fake that allows only the call surface the
-service uses (`table().select("*")/eq/in_/insert/delete/execute`). It mirrors the
+service uses (`table().select("*")/eq/in_/insert/update/delete/execute`). It mirrors the
 `companion_comments` table of migration 0007: BIGSERIAL id, `now()` default for
 `created_at`, and the foreign keys to `companion_posts` and `users`.
 """
@@ -20,6 +21,7 @@ from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.db.supabase import get_supabase
 from app.main import create_app
+from app.services import companion_comments as comment_service
 
 MIGRATION = (
     Path(__file__).resolve().parents[1] / "supabase" / "migrations" / "0007_companion_comments.sql"
@@ -60,11 +62,14 @@ class _Query:
     def insert(self, row: dict[str, Any]) -> "_Query":
         return self._start("insert", dict(row))
 
+    def update(self, values: dict[str, Any]) -> "_Query":
+        return self._start("update", dict(values))
+
     def delete(self) -> "_Query":
         return self._start("delete")
 
     def eq(self, column: str, value: Any) -> "_Query":
-        assert self._op in ("select", "delete")
+        assert self._op in ("select", "update", "delete")
         self._filters.append((column, {str(value)}))
         return self
 
@@ -85,6 +90,15 @@ class _Query:
             gone = [row for row in rows if self._matches(row)]
             self._db.tables[self._table] = [row for row in rows if not self._matches(row)]
             return _Result(gone)
+        if self._op == "update":
+            self._db.update_filters.append(sorted(column for column, _ in self._filters))
+            self._db.update_bodies.append(dict(self._payload or {}))
+            changed = []
+            for row in rows:
+                if self._matches(row):
+                    row.update(self._payload or {})
+                    changed.append(dict(row))
+            return _Result(changed)
         assert self._op == "insert"
         return _Result([self._db.insert(self._table, self._payload or {})])
 
@@ -97,6 +111,9 @@ class FakeSupabase:
             "companion_comments": [],
         }
         self._ids = itertools.count(100)
+        # The filter columns of each update, to check it is narrowed by id and post_id.
+        self.update_filters: list[list[str]] = []
+        self.update_bodies: list[dict[str, Any]] = []
         self._clock = datetime(2026, 11, 28, 3, 0, tzinfo=UTC)
 
     def table(self, name: str) -> _Query:
@@ -364,3 +381,109 @@ def test_delete_on_unknown_post_is_404(client: TestClient) -> None:
 def test_delete_rejects_bad_comment_id(client: TestClient) -> None:
     response = client.delete(url(POST, 0), headers=auth(OTHER))
     assert_error(response, 400, "VALIDATION_ERROR", "commentId")
+
+
+# --------------------------------------------------------------------------
+# PATCH (D17)
+# --------------------------------------------------------------------------
+
+
+def patch_comment(
+    client: TestClient, comment_id: int, content: Any, user: int | None = OTHER, post_id: int = POST
+):
+    headers = auth(user) if user is not None else {}
+    return client.patch(url(post_id, comment_id), json={"content": content}, headers=headers)
+
+
+def test_author_edits_own_comment(client: TestClient, fake: FakeSupabase) -> None:
+    comment = post_ok(client, "before", user=OTHER)
+    response = patch_comment(client, comment["id"], "  after edit  ")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["content"] == "after edit"
+    assert body["id"] == comment["id"]
+    assert body["postId"] == POST
+    assert body["author"] == {"id": OTHER, "nickname": "Other"}
+    assert body["isMine"] is True
+    assert body["createdAt"] == comment["createdAt"]
+    assert set(body) == set(comment)
+    stored = fake.tables["companion_comments"]
+    assert len(stored) == 1 and stored[0]["content"] == "after edit"
+    assert fake.update_filters == [["id", "post_id"]]
+    assert fake.update_bodies == [{"content": "after edit"}]
+
+
+def test_edited_text_shows_in_the_list_at_the_same_place(client: TestClient) -> None:
+    first = post_ok(client, "first", user=OTHER)
+    post_ok(client, "second", user=THIRD)
+    assert patch_comment(client, first["id"], "first, edited").status_code == 200
+    items = client.get(url(POST)).json()["items"]
+    assert [item["content"] for item in items] == ["first, edited", "second"]
+    assert items[0]["createdAt"] == first["createdAt"]
+
+
+def test_edit_accepts_200_characters(client: TestClient) -> None:
+    comment = post_ok(client, "x")
+    assert patch_comment(client, comment["id"], "가" * 200).json()["content"] == "가" * 200
+
+
+def test_second_user_cannot_edit_someone_elses_comment(
+    client: TestClient, fake: FakeSupabase
+) -> None:
+    comment = post_ok(client, "keep me", user=OTHER)
+    for user in (THIRD, AUTHOR):
+        assert_error(patch_comment(client, comment["id"], "hijack", user=user), 403, "NOT_AUTHOR")
+    assert fake.tables["companion_comments"][0]["content"] == "keep me"
+    assert fake.update_filters == []
+
+
+def test_edit_requires_login(client: TestClient, fake: FakeSupabase) -> None:
+    comment = post_ok(client, "x")
+    assert_error(patch_comment(client, comment["id"], "y", user=None), 401, "UNAUTHORIZED")
+    assert fake.tables["companion_comments"][0]["content"] == "x"
+
+
+def test_edit_unknown_comment_is_404(client: TestClient, fake: FakeSupabase) -> None:
+    assert_error(patch_comment(client, 123456, "y"), 404, "COMMENT_NOT_FOUND")
+    assert fake.update_filters == []
+
+
+def test_edit_of_comment_deleted_after_the_check_is_404(
+    client: TestClient, fake: FakeSupabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The update matches no row (deleted between the author check and the update).
+    monkeypatch.setattr(comment_service, "_own_comment", lambda *args: None)
+    assert_error(patch_comment(client, 123456, "y"), 404, "COMMENT_NOT_FOUND")
+    assert fake.update_filters == [["id", "post_id"]]
+
+
+def test_edit_comment_of_another_post_is_404(client: TestClient, fake: FakeSupabase) -> None:
+    comment = post_ok(client, "other post", post_id=OTHER_POST)
+    assert_error(patch_comment(client, comment["id"], "y"), 404, "COMMENT_NOT_FOUND")
+    assert fake.tables["companion_comments"][0]["content"] == "other post"
+    assert fake.update_filters == []
+
+
+def test_edit_on_unknown_post_is_404(client: TestClient, fake: FakeSupabase) -> None:
+    comment = post_ok(client, "x")
+    response = patch_comment(client, comment["id"], "y", post_id=MISSING_POST)
+    assert_error(response, 404, "COMPANION_NOT_FOUND")
+    assert fake.update_filters == []
+
+
+@pytest.mark.parametrize("content", ["", "   ", "\n\t", "a" * 201, None, 5])
+def test_edit_rejects_bad_content(client: TestClient, fake: FakeSupabase, content: Any) -> None:
+    comment = post_ok(client, "x")
+    assert_error(patch_comment(client, comment["id"], content), 400, "VALIDATION_ERROR", "content")
+    assert fake.tables["companion_comments"][0]["content"] == "x"
+    assert fake.update_filters == []
+
+
+def test_edit_rejects_missing_content(client: TestClient) -> None:
+    comment = post_ok(client, "x")
+    response = client.patch(url(POST, comment["id"]), json={}, headers=auth(OTHER))
+    assert_error(response, 400, "VALIDATION_ERROR", "content")
+
+
+def test_edit_rejects_bad_comment_id(client: TestClient) -> None:
+    assert_error(patch_comment(client, 0, "y"), 400, "VALIDATION_ERROR", "commentId")
