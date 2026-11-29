@@ -308,6 +308,25 @@ def companion_counts(db: Client, event_ids: Iterable[int]) -> dict[int, int]:
     return dict(counts)
 
 
+def favorite_ids(db: Client, user_id: int | None, event_ids: Iterable[int]) -> set[int]:
+    """The ids among `event_ids` the user has a heart on (D13): one query, none when signed out.
+
+    A page holds at most `MAX_PAGE_SIZE` ids, far below `IN_CHUNK`, so one `in_` suffices.
+    """
+    ids = sorted(set(event_ids))
+    if user_id is None or not ids:
+        return set()
+    rows = (
+        db.table("favorites")
+        .select("event_id")
+        .eq("user_id", user_id)
+        .in_("event_id", ids)
+        .execute()
+        .data
+    ) or []
+    return {int(row["event_id"]) for row in rows}
+
+
 def _float_or_none(value: Any) -> float | None:
     return None if value is None else float(value)
 
@@ -372,8 +391,13 @@ def _apply_list_filters(query: Any, params: EventListQuery, now: datetime) -> An
 # --------------------------------------------------------------------------
 
 
-def list_events(db: Client, params: EventListQuery) -> PageResponse[EventListItem]:
-    """`GET /api/events`: date sort is paged in the DB, distance sort in memory (cap 5000)."""
+def list_events(
+    db: Client, params: EventListQuery, user_id: int | None = None
+) -> PageResponse[EventListItem]:
+    """`GET /api/events`: date sort is paged in the DB, distance sort in memory (cap 5000).
+
+    `user_id` only sets `isFavorite`; it never changes which events are listed.
+    """
     now = utcnow()
     offset = (params.page - 1) * params.size
 
@@ -408,10 +432,12 @@ def list_events(db: Client, params: EventListQuery) -> PageResponse[EventListIte
         page_items = [(row, _distance(row, params.lat, params.lng)) for row in data]
 
     counts = companion_counts(db, (int(row["id"]) for row, _ in page_items))
+    hearts = favorite_ids(db, user_id, (int(row["id"]) for row, _ in page_items))
     items = [
         EventListItem(
             **_summary_fields(row, counts.get(int(row["id"]), 0)),
             distance=distance,
+            is_favorite=int(row["id"]) in hearts,
         )
         for row, distance in page_items
     ]
@@ -478,6 +504,7 @@ def get_event_detail(db: Client, event_id: int, user_id: int | None) -> EventDet
             status = participation[0]["status"]
 
     counts = companion_counts(db, [event_id])
+    is_favorite = event_id in favorite_ids(db, user_id, [event_id])
     return EventDetail(
         **_summary_fields(row, counts.get(event_id, 0)),
         address=row.get("address") or "",
@@ -498,4 +525,5 @@ def get_event_detail(db: Client, event_id: int, user_id: int | None) -> EventDet
         my_participation_status=status,
         official_url=http_url(row.get("official_url")),  # never javascript:, data:, ...
         organizer=row.get("organizer") or None,
+        is_favorite=is_favorite,
     )
