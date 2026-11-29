@@ -336,6 +336,10 @@ class SpeechProviderError(Exception):
         self.code = code
 
 
+class NotAudioAnswer(Exception):
+    """A 200 whose content type is not `audio/*` (a proxy or a captive page, say)."""
+
+
 def _elevenlabs_client() -> httpx.AsyncClient:
     """Test seam: tests replace this to return a client on an `httpx.MockTransport`."""
     return httpx.AsyncClient(timeout=ELEVENLABS_HTTP_TIMEOUT)
@@ -372,6 +376,8 @@ async def request_elevenlabs_speech(text: str, model: str) -> bytes:
         raise TimeoutError("ElevenLabs request timed out") from None
     if response.status_code != 200:
         raise SpeechProviderError(response.status_code, _provider_error_code(response))
+    if not response.headers.get("content-type", "").strip().lower().startswith("audio/"):
+        raise NotAudioAnswer  # a failed try: the fallback is asked and nothing is cached
     return response.content
 
 
