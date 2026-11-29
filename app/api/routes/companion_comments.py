@@ -14,6 +14,7 @@ from app.schemas.companion_comment import (
     CompanionComment,
     CompanionCommentCreate,
     CompanionCommentList,
+    CompanionCommentUpdate,
 )
 from app.services import companion_comments as service
 
@@ -45,6 +46,17 @@ def create_comment(
     post_id: PostId, body: CompanionCommentCreate, user_id: CurrentUser, db: SupabaseDep
 ) -> CompanionComment:
     return service.create_comment(db, post_id, user_id, body)
+
+
+@router.patch("/companions/{postId}/comments/{commentId}", response_model=CompanionComment)
+def update_comment(
+    post_id: PostId,
+    comment_id: CommentId,
+    body: CompanionCommentUpdate,
+    user_id: CurrentUser,
+    db: SupabaseDep,
+) -> CompanionComment:
+    return service.update_comment(db, post_id, comment_id, user_id, body)
 
 
 @router.delete("/companions/{postId}/comments/{commentId}", status_code=204)

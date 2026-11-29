@@ -1,6 +1,6 @@
-"""Companion post comments (D8a): list, create, delete.
+"""Companion post comments (D8a): list, create, delete; edit (D17).
 
-Plain PostgREST calls only (`select("*")` with `eq`/`in_`, `insert`, `delete`), as in
+Plain PostgREST calls only (`select("*")` with `eq`/`in_`, `insert`, `update`, `delete`), as in
 `app/services/companions.py`. Sorting and pagination are done in Python.
 """
 
@@ -16,6 +16,7 @@ from app.schemas.companion_comment import (
     CompanionComment,
     CompanionCommentCreate,
     CompanionCommentList,
+    CompanionCommentUpdate,
 )
 
 TABLE = "companion_comments"
@@ -96,12 +97,35 @@ def create_comment(
     return _to_model(row, _users_by_id(db, {author_id}), author_id)
 
 
-def delete_comment(db: Client, post_id: int, comment_id: int, user_id: int) -> None:
-    """Only the comment's author may delete it. A comment of another post is not found."""
+def _own_comment(db: Client, post_id: int, comment_id: int, user_id: int, action: str) -> None:
+    """404 unless the comment is on this post, 403 unless `user_id` wrote it."""
     _ensure_post(db, post_id)
     rows = _select(db, TABLE, id=comment_id, post_id=post_id)
     if not rows:
         raise AppError(404, "COMMENT_NOT_FOUND", "Comment not found")
     if rows[0]["author_id"] != user_id:
-        raise AppError(403, "NOT_AUTHOR", "Only the author can delete this comment")
+        raise AppError(403, "NOT_AUTHOR", f"Only the author can {action} this comment")
+
+
+def update_comment(
+    db: Client, post_id: int, comment_id: int, user_id: int, body: CompanionCommentUpdate
+) -> CompanionComment:
+    """Only the comment's author may edit it. `created_at` is kept; there is no edited mark."""
+    _own_comment(db, post_id, comment_id, user_id, "edit")
+    rows = (
+        db.table(TABLE)
+        .update({"content": body.content})
+        .eq("id", comment_id)
+        .eq("post_id", post_id)
+        .execute()
+        .data
+    )
+    if not rows:  # Deleted between the check and the update.
+        raise AppError(404, "COMMENT_NOT_FOUND", "Comment not found")
+    return _to_model(rows[0], _users_by_id(db, {user_id}), user_id)
+
+
+def delete_comment(db: Client, post_id: int, comment_id: int, user_id: int) -> None:
+    """Only the comment's author may delete it. A comment of another post is not found."""
+    _own_comment(db, post_id, comment_id, user_id, "delete")
     db.table(TABLE).delete().eq("id", comment_id).eq("post_id", post_id).execute()
