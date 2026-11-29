@@ -8,10 +8,12 @@
 `_ja` column when the source text is not blank and the `_ja` is null or blank; a `_ja`
 that has a text is never overwritten. Each distinct (field, text) pair is translated
 once and written to every event that has it. A text without Hangul is copied as it is,
-with no model call. A translation that still contains Hangul, or is blank, is refused:
-that field stays null and the frontend shows the original. A failed call leaves its
-rows untouched; after `MAX_FAILURES` failed calls in a row the model is not called
-again. A second run fills what the first left.
+with no model call. An answer is checked against its source (`check_answer`: no Hangul,
+no digit run or URL the source lacks, an address keeps its Seoul district, a sane
+length); a refused one leaves the field null and the frontend shows the original. A
+write happens only where the `_ja` is still empty and the source is unchanged. A
+failed call leaves its rows untouched; after `MAX_FAILURES` failed calls in a row the
+model is not called again. A second run fills what the first left.
 """
 
 import argparse
@@ -19,19 +21,19 @@ import json
 import logging
 import re
 import sys
+import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
-
-from postgrest import ReturnMethod
+from typing import Any, NamedTuple
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.time import now_kst
 from app.db.supabase import get_supabase
 from pipelines import seoul_ingest
+from pipelines.tour_ingest import JA_GU_TO_GU
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,30 @@ EXIT_NOT_CONFIGURED = 2
 
 # Hangul syllables, jamo and compatibility jamo.
 _HANGUL = re.compile("[ᄀ-ᇿ㄰-㆏ꥠ-꥿가-힯ힰ-퟿]")
+_DIGITS = re.compile("[0-9]+")
+_THOUSANDS = re.compile("(?<=[0-9]),(?=[0-9]{3}(?![0-9]))")
+_URL = re.compile(r"(?:https?://|www\.)[^\s<>\"'()（）「」『』、。，]+", re.IGNORECASE)
+_URL_TRAILING = ".,;:!?"
+
+# An answer's length (characters other than whitespace) must lie within
+# [LENGTH_MIN_RATIO * n, LENGTH_MAX_RATIO * n + LENGTH_SLACK] of the source's n.
+# Japanese renderings of Korean run about 0.8-1.5x in characters: Sino-Korean words
+# shrink to kanji, Korean names grow in katakana (롯데월드 4 -> ロッテワールド 7). The
+# bounds leave room for that and catch an answer that dropped most of the text, or
+# carries a different or added one. The slack keeps very short texts (월 -> 月曜日) in.
+LENGTH_MIN_RATIO = 0.3
+LENGTH_MAX_RATIO = 3.0
+LENGTH_SLACK = 10
+
+# Seoul's 25 districts -> their Japanese names. The pairs are `tour_ingest.JA_GU_TO_GU`
+# (KTO's Japanese feed), checked on 2026-11-29 against the district table of Japanese
+# Wikipedia "ソウル特別市" (revision 111426592, codes 11010-11250). That table writes
+# Jongno 鐘路区 where KTO writes 鍾路区, so an answer may use either.
+SEOUL_DISTRICTS_JA: dict[str, str] = {gu: ja for ja, gu in JA_GU_TO_GU.items()}
+_DISTRICT_VARIANTS: dict[str, tuple[str, ...]] = {"종로구": ("鍾路区", "鐘路区")}
+_DISTRICTS_IN_SOURCE = re.compile("|".join(sorted(SEOUL_DISTRICTS_JA, key=len, reverse=True)))
+
+REFUSAL_REASONS = ("hangul", "digits", "url", "district", "length", "missing")
 
 _INSTRUCTIONS = (
     "You translate fields of Korean cultural event listings into natural Japanese for "
@@ -74,7 +100,11 @@ _INSTRUCTIONS = (
     "line breaks, numbers, dates, times, prices, telephone numbers and URLs exactly as they "
     "are. Write Korean proper nouns as for event titles: recognisable, in Japanese script "
     "(katakana or the usual kanji), never in Hangul. Return a text that is already Japanese "
-    'or English unchanged. Answer with JSON only: {"items": [{"id": <same id>, "ja": "..."}]}'
+    "or English unchanged. Write a Seoul district (구) with exactly the Japanese name in "
+    "this table: "
+    + ", ".join(f"{gu}={ja}" for gu, ja in SEOUL_DISTRICTS_JA.items())
+    + ". Write the same place name the same way in every item. "
+    'Answer with JSON only: {"items": [{"id": <same id>, "ja": "..."}]}'
 )
 
 
@@ -86,6 +116,51 @@ def _blank(value: Any) -> bool:
     return not isinstance(value, str) or not value.strip()
 
 
+def _digit_runs(text: str) -> set[str]:
+    """Runs of digits: full-width digits as ASCII, thousands separators and leading zeros
+    ignored (`５，０００` and `5000` are the same run; `09` and `9` too)."""
+    plain = _THOUSANDS.sub("", unicodedata.normalize("NFKC", text))
+    return {run.lstrip("0") or "0" for run in _DIGITS.findall(plain)}
+
+
+def _urls(text: str) -> list[str]:
+    return [match.rstrip(_URL_TRAILING) for match in _URL.findall(text)]
+
+
+def _visible_length(text: str) -> int:
+    return sum(1 for char in text if not char.isspace())
+
+
+def _districts_missing(source: str, answer: str) -> bool:
+    """True when the source names a Seoul district whose Japanese name the answer lacks."""
+    for gu in set(_DISTRICTS_IN_SOURCE.findall(source)):
+        names = _DISTRICT_VARIANTS.get(gu, (SEOUL_DISTRICTS_JA[gu],))
+        if not any(name in answer for name in names):
+            return True
+    return False
+
+
+def check_answer(source: str, answer: str, *, field_name: str = "") -> str | None:
+    """Why `answer` cannot be the translation of `source`, or None when it can.
+
+    Deterministic, in this order: no Hangul left; every digit run and every URL of the
+    answer occurs in the source; for an address, every Seoul district the source names
+    appears under its Japanese name; the length is within the ratio bounds above.
+    """
+    if has_hangul(answer):
+        return "hangul"
+    if not _digit_runs(answer) <= _digit_runs(source):
+        return "digits"
+    if any(url not in source for url in _urls(answer)):
+        return "url"
+    if field_name == "address" and _districts_missing(source, answer):
+        return "district"
+    size, length = _visible_length(source), _visible_length(answer)
+    if not LENGTH_MIN_RATIO * size <= length <= LENGTH_MAX_RATIO * size + LENGTH_SLACK:
+        return "length"
+    return None
+
+
 @dataclass
 class Unit:
     """One distinct (field, text) pair and the events that have it."""
@@ -95,6 +170,7 @@ class Unit:
     text: str
     event_ids: list[Any]
     rank: tuple[int, str]
+    raw: dict[Any, Any] = field(default_factory=dict)  # event id -> source value as read
 
 
 @dataclass
@@ -103,10 +179,12 @@ class FieldCounts:
     copied: int = 0  # no Hangul: copied without a model call
     sent: int = 0
     translated: int = 0
-    refused: int = 0  # answered, but missing, blank or still Hangul
+    refused: int = 0  # no usable answer; why is in `reasons`
     failed: int = 0  # in a call that failed
     rows: int = 0  # rows the copied and translated texts cover
     rows_written: int = 0
+    rows_skipped: int = 0  # filled or changed by someone else between the read and the write
+    reasons: dict[str, int] = field(default_factory=lambda: dict.fromkeys(REFUSAL_REASONS, 0))
 
 
 @dataclass
@@ -130,8 +208,12 @@ class DetailRun:
             f"rows_written={self.total('rows_written')}",
             f"calls={self.calls}",
             f"failed_calls={self.failed_calls}",
-            f"dry_run={str(dry_run).lower()}",
         ]
+        parts += [
+            f"{reason}={sum(c.reasons[reason] for c in self.per_field.values())}"
+            for reason in REFUSAL_REASONS
+        ]
+        parts.append(f"dry_run={str(dry_run).lower()}")
         return " ".join(parts)
 
     def as_report(self) -> dict[str, Any]:
@@ -190,10 +272,10 @@ def collect_units(
             text = source.strip()
             unit = units.get((name, text))
             if unit is None:
-                units[(name, text)] = Unit(len(units) + 1, name, text, [event["id"]], rank)
-            else:
-                unit.event_ids.append(event["id"])
-                unit.rank = min(unit.rank, rank)
+                unit = units[(name, text)] = Unit(len(units) + 1, name, text, [], rank)
+            unit.event_ids.append(event["id"])
+            unit.raw[event["id"]] = source
+            unit.rank = min(unit.rank, rank)
     return sorted(units.values(), key=lambda unit: (unit.rank, unit.id))
 
 
@@ -235,11 +317,17 @@ def fit(name: str, text: str) -> str:
     return text if width is None else text[:width]
 
 
-def parse_answer(content: Any, batch: Sequence[Unit]) -> dict[int, str] | None:
-    """Accepted translations by unit id; None when the answer is not the JSON asked for.
+class Parsed(NamedTuple):
+    accepted: dict[int, str]  # unit id -> translation, fitted to the column
+    refused: dict[int, str]  # unit id -> reason (`REFUSAL_REASONS`)
 
-    Only ids that were sent, a non-blank text and a text without Hangul are accepted;
-    a text is cut to its column's width the way the pipeline fits other texts.
+
+def parse_answer(content: Any, batch: Sequence[Unit]) -> Parsed | None:
+    """The answer checked item by item; None when it is not the JSON asked for.
+
+    Only ids that were sent and a non-blank text that passes `check_answer` are
+    accepted; a text is cut to its column's width the way the pipeline fits other texts.
+    Every other sent id is refused with its reason (`missing` when no usable text came).
     """
     try:
         payload = json.loads(content) if isinstance(content, str) else None
@@ -250,6 +338,7 @@ def parse_answer(content: Any, batch: Sequence[Unit]) -> dict[int, str] | None:
         return None
     by_id = {unit.id: unit for unit in batch}
     accepted: dict[int, str] = {}
+    refused: dict[int, str] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -257,10 +346,19 @@ def parse_answer(content: Any, batch: Sequence[Unit]) -> dict[int, str] | None:
         if isinstance(unit_id, bool) or not isinstance(unit_id, int) or unit_id not in by_id:
             continue
         value = item.get("ja")
-        if _blank(value) or has_hangul(value):
+        if _blank(value):
             continue
-        accepted[unit_id] = fit(by_id[unit_id].field, value.strip())
-    return accepted
+        unit = by_id[unit_id]
+        reason = check_answer(unit.text, value.strip(), field_name=unit.field)
+        if reason is None:
+            accepted[unit_id] = fit(unit.field, value.strip())
+            refused.pop(unit_id, None)
+        elif unit_id not in accepted:
+            refused[unit_id] = reason
+    for unit_id in by_id:
+        if unit_id not in accepted:
+            refused.setdefault(unit_id, "missing")
+    return Parsed(accepted, refused)
 
 
 def _ask(openai_client: Any, model: str, batch: Sequence[Unit]) -> Any:
@@ -278,16 +376,42 @@ def _ask(openai_client: Any, model: str, batch: Sequence[Unit]) -> Any:
 
 # ---- writing ------------------------------------------------------------------------
 def _write(client: Any, unit: Unit, text: str, run: DetailRun, dry_run: bool) -> None:
+    """Write `text` only where the `_ja` is still empty and the source is still as read.
+
+    Each chunk is read again first: a row whose source text changed is left out. The
+    update itself is a compare-and-set on the `_ja` value just read (null, or that exact
+    blank text), so a value someone filled in between is never overwritten.
+    """
     counts = run.per_field[unit.field]
     counts.rows += len(unit.event_ids)
     if dry_run:
         return
     ja_column = DETAIL_FIELDS[unit.field][0]
     for chunk in seoul_ingest._chunks(unit.event_ids, WRITE_CHUNK_SIZE):
-        client.table("events").update({ja_column: text}, returning=ReturnMethod.minimal).in_(
-            "id", chunk
-        ).execute()
-        counts.rows_written += len(chunk)
+        current = (
+            client.table("events")
+            .select(f"id,{unit.field},{ja_column}")
+            .in_("id", chunk)
+            .execute()
+            .data
+            or []
+        )
+        by_value: dict[str | None, list[Any]] = {}
+        for row in current:
+            ja_value = row.get(ja_column)
+            if row.get(unit.field) == unit.raw.get(row["id"]) and _blank(ja_value):
+                key = ja_value if isinstance(ja_value, str) else None
+                by_value.setdefault(key, []).append(row["id"])
+        written = 0
+        for ja_value, ids in by_value.items():
+            query = client.table("events").update({ja_column: text}).in_("id", ids)
+            if ja_value is None:
+                query = query.is_(ja_column, "null")
+            else:
+                query = query.eq(ja_column, ja_value)
+            written += len(query.execute().data or [])
+        counts.rows_written += written
+        counts.rows_skipped += len(chunk) - written
 
 
 def translate_details(
@@ -347,9 +471,11 @@ def translate_details(
             continue
         failures = 0
         for unit in batch:
-            text = accepted.get(unit.id)
+            text = accepted.accepted.get(unit.id)
             if text is None:
                 run.per_field[unit.field].refused += 1
+                reason = accepted.refused.get(unit.id, "missing")
+                run.per_field[unit.field].reasons[reason] += 1
                 continue
             run.per_field[unit.field].translated += 1
             _write(client, unit, text, run, dry_run)
