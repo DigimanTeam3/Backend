@@ -2444,6 +2444,7 @@ SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "supabase-api-key": re.compile("sb" + r"_(?:secret|publishable)_[A-Za-z0-9_-]{20,}"),
     "private-key": re.compile("-----BEGIN " + r"(?:[A-Z]+ )?PRIVATE KEY-----"),
     "aws-access-key": re.compile("AK" + r"IA[0-9A-Z]{16}"),
+    "elevenlabs-api-key": re.compile(r"(?<![A-Za-z0-9_-])" + "s" + r"k_[0-9a-f]{48}(?![0-9a-f])"),
 }
 MAX_SCAN_BYTES = 5 * 1024 * 1024
 
@@ -2457,6 +2458,7 @@ def test_secret_patterns_detect_synthetic_samples() -> None:
         "supabase-api-key": "sb" + "_secret_" + "Zz9" * 8,
         "private-key": "-----BEGIN " + "RSA PRIVATE KEY-----",
         "aws-access-key": "AK" + "IA" + "ABCDEFGHIJKLMNOP",
+        "elevenlabs-api-key": "s" + "k_" + "0123456789abcdef" * 3,
     }
     assert {name: bool(SECRET_PATTERNS[name].search(text)) for name, text in samples.items()} == {
         name: True for name in samples
@@ -2507,6 +2509,7 @@ def _env_example() -> dict[str, str]:
         "SEOUL_OPEN_API_KEY",
         "LINE_CHANNEL_SECRET",
         "LINE_CHANNEL_ID",
+        "ELEVENLABS_API_KEY",
     ],
 )
 def test_env_example_leaves_credential_empty(key: str) -> None:
