@@ -272,6 +272,12 @@ def test_a_refused_translation_leaves_the_field_null() -> None:
         ("상세: https://yeyak.seoul.go.kr/a?b=1", "詳細: https://yeyak.seoul.go.kr/a?b=1", None),
         ("상세 안내 참조", "詳細は https://evil.example/ を参照", "url"),
         ("홈페이지 www.example.com 참조", "サイト www.example.org 参照", "url"),
+        ("예약은 https://a.kr/x 에서", "予約はhttps://a.kr/xで", None),  # Japanese right after
+        ("예약: https://a.kr/x?y=1", "予約：https://a.kr/x?y=1でお願いします", None),
+        ("홈페이지 www.a.kr 참조", "ホームページ https://www.a.kr 参照", None),  # scheme added
+        ("홈페이지 www.a.kr 참조", "ホームページ https://www.b.kr 参照", "url"),
+        ("예약은 https://a.kr/x 에서", "予約はhttps://a.kr/xyzで", "url"),
+        ("문의 (https://a.kr/x)", "お問い合わせ（https://a.kr/x）", None),
         ("무료", "無料", None),  # very short source
         ("월", "月曜日", None),
         ("현장에서 선착순으로 접수합니다. " * 10, "受付", "length"),  # too short
@@ -295,6 +301,15 @@ def test_check_answer(source: str, answer: str, reason: str | None) -> None:
         ("서울 마포구 와우산로 94 (서대문구 경계)", "ソウル麻浦区臥牛山路94（西大門区境界）", None),
         ("서울 마포구 와우산로 94 (서대문구 경계)", "ソウル麻浦区臥牛山路94（境界）", "district"),
         ("경기 과천시 광명로 313", "京畿道果川市光明路313", None),  # no Seoul district
+        ("서울 성동구 성수이로 74", "ソウル特別市城東区聖水二路74", None),
+        (
+            "서울 성동구 성수이로 74",
+            "ソウル特別市城東区聖水二路74（広津区寄り）",
+            "district",
+        ),  # added
+        ("서울 중구 을지로 281", "ソウル特別市中区乙支路281 中浪区", "district"),
+        ("서울 종로구 세종대로 175", "ソウル特別市鐘路区世宗大路175", None),
+        ("서울 성수동 1가", "ソウル城東区聖水洞1街", None),  # the source names none: not applied
     ],
 )
 def test_check_answer_district_for_addresses(source: str, answer: str, reason: str | None) -> None:

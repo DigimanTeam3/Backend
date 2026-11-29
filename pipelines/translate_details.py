@@ -69,8 +69,10 @@ EXIT_NOT_CONFIGURED = 2
 _HANGUL = re.compile("[ᄀ-ᇿ㄰-㆏ꥠ-꥿가-힯ힰ-퟿]")
 _DIGITS = re.compile("[0-9]+")
 _THOUSANDS = re.compile("(?<=[0-9]),(?=[0-9]{3}(?![0-9]))")
-_URL = re.compile(r"(?:https?://|www\.)[^\s<>\"'()（）「」『』、。，]+", re.IGNORECASE)
+# A URL is printable ASCII without <>"'(): Japanese text may follow it with no space.
+_URL = re.compile(r"(?:https?://|www\.)[!#-&*-;=?-~]+", re.IGNORECASE)
 _URL_TRAILING = ".,;:!?"
+_SCHEME = re.compile(r"^https?://", re.IGNORECASE)
 
 # An answer's length (characters other than whitespace) must lie within
 # [LENGTH_MIN_RATIO * n, LENGTH_MAX_RATIO * n + LENGTH_SLACK] of the source's n.
@@ -89,6 +91,10 @@ LENGTH_SLACK = 10
 SEOUL_DISTRICTS_JA: dict[str, str] = {gu: ja for ja, gu in JA_GU_TO_GU.items()}
 _DISTRICT_VARIANTS: dict[str, tuple[str, ...]] = {"종로구": ("鍾路区", "鐘路区")}
 _DISTRICTS_IN_SOURCE = re.compile("|".join(sorted(SEOUL_DISTRICTS_JA, key=len, reverse=True)))
+_JA_TO_DISTRICT: dict[str, str] = {
+    name: gu for gu, ja in SEOUL_DISTRICTS_JA.items() for name in _DISTRICT_VARIANTS.get(gu, (ja,))
+}
+_DISTRICTS_IN_ANSWER = re.compile("|".join(sorted(_JA_TO_DISTRICT, key=len, reverse=True)))
 
 REFUSAL_REASONS = ("hangul", "digits", "url", "district", "length", "missing")
 
@@ -124,19 +130,28 @@ def _digit_runs(text: str) -> set[str]:
 
 
 def _urls(text: str) -> list[str]:
-    return [match.rstrip(_URL_TRAILING) for match in _URL.findall(text)]
+    """The URLs of a text without their scheme (`https://www.a.kr` and `www.a.kr` match)."""
+    return [_SCHEME.sub("", match.rstrip(_URL_TRAILING)) for match in _URL.findall(text)]
 
 
 def _visible_length(text: str) -> int:
     return sum(1 for char in text if not char.isspace())
 
 
-def _districts_missing(source: str, answer: str) -> bool:
-    """True when the source names a Seoul district whose Japanese name the answer lacks."""
-    for gu in set(_DISTRICTS_IN_SOURCE.findall(source)):
+def _districts_differ(source: str, answer: str) -> bool:
+    """True when the districts of an address answer are not those its source names.
+
+    Every Seoul district the source names must appear under its Japanese name, and,
+    when the source names at least one, the answer may name no other district.
+    """
+    named = set(_DISTRICTS_IN_SOURCE.findall(source))
+    for gu in named:
         names = _DISTRICT_VARIANTS.get(gu, (SEOUL_DISTRICTS_JA[gu],))
         if not any(name in answer for name in names):
             return True
+    if named:
+        found = {_JA_TO_DISTRICT[ja] for ja in _DISTRICTS_IN_ANSWER.findall(answer)}
+        return not found <= named
     return False
 
 
@@ -144,8 +159,9 @@ def check_answer(source: str, answer: str, *, field_name: str = "") -> str | Non
     """Why `answer` cannot be the translation of `source`, or None when it can.
 
     Deterministic, in this order: no Hangul left; every digit run and every URL of the
-    answer occurs in the source; for an address, every Seoul district the source names
-    appears under its Japanese name; the length is within the ratio bounds above.
+    answer occurs in the source (URLs compared without their scheme); for an address, the
+    Seoul districts are exactly those the source names (see `_districts_differ`); the
+    length is within the ratio bounds above.
     """
     if has_hangul(answer):
         return "hangul"
@@ -153,7 +169,7 @@ def check_answer(source: str, answer: str, *, field_name: str = "") -> str | Non
         return "digits"
     if any(url not in source for url in _urls(answer)):
         return "url"
-    if field_name == "address" and _districts_missing(source, answer):
+    if field_name == "address" and _districts_differ(source, answer):
         return "district"
     size, length = _visible_length(source), _visible_length(answer)
     if not LENGTH_MIN_RATIO * size <= length <= LENGTH_MAX_RATIO * size + LENGTH_SLACK:
