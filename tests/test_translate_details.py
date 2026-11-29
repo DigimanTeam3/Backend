@@ -652,3 +652,113 @@ def test_run_seed_survives_a_database_error_in_the_details_step(
     monkeypatch.setattr(translate_details, "_read_events", broken)
     assert run_seed.main([*OFFLINE, "--skip-notify"]) == run_seed.EXIT_OK
     assert "error: ja details failed: ConnectionError" in capsys.readouterr().err
+
+
+# ---- the organizer (D16) ------------------------------------------------------------
+def test_the_organizer_is_a_detail_field_read_sent_and_written() -> None:
+    assert list(translate_details.DETAIL_FIELDS)[-1] == "organizer"
+    assert translate_details.DETAIL_FIELDS["organizer"] == ("organizer_ja", 255)
+    columns = translate_details.EVENT_COLUMNS.split(",")
+    assert "organizer" in columns and "organizer_ja" in columns
+
+    db = _FakeSupabase()
+    events = [_event(db, organizer="서울문화재단") for _ in range(2)]
+    kept = _event(db, organizer="서울문화재단", organizer_ja="ソウル文化財団")
+    model = FakeModel()
+    run = _run(db, model)
+
+    assert model.sent_texts == [("organizer", "서울문화재단")]
+    for event in events:
+        assert _row(db, event["id"])["organizer_ja"] == "訳アアアアアア"
+    assert _row(db, kept["id"])["organizer_ja"] == "ソウル文化財団"
+    counts = run.per_field["organizer"]
+    assert (counts.texts, counts.sent, counts.translated, counts.rows_written) == (1, 1, 1, 2)
+    updates = [w for w in db.writes if w["op"] == "update"]
+    assert updates and all(set(w["payload"]) == {"organizer_ja"} for w in updates)
+
+
+def test_the_organizer_placeholder_and_a_blank_are_not_units() -> None:
+    events = [
+        {"id": 1, "organizer": "기타"},
+        {"id": 2, "organizer": "  기타 "},  # the placeholder once trimmed
+        {"id": 3, "organizer": ""},
+        {"id": 4, "organizer": "   "},
+        {"id": 5, "organizer": None},
+        {"id": 6, "organizer": "기타 문화단체"},  # a name that only starts with it
+    ]
+    units = translate_details.collect_units(events, now=NOW)
+    assert [(u.field, u.text, u.event_ids) for u in units] == [("organizer", "기타 문화단체", [6])]
+
+
+def test_the_placeholder_rule_is_only_for_the_organizer() -> None:
+    units = translate_details.collect_units([{"id": 1, "fee": "기타", "hours": "기타"}], now=NOW)
+    assert sorted((u.field, u.text) for u in units) == [("fee", "기타"), ("hours", "기타")]
+
+
+def test_a_placeholder_or_blank_organizer_is_not_sent_and_nothing_is_written() -> None:
+    db = _FakeSupabase()
+    events = [_event(db, organizer=value) for value in ("기타", " 기타 ", "", "   ")]
+    model = FakeModel()
+    run = _run(db, model)
+
+    assert model.calls == []
+    assert [w for w in db.writes if w["op"] == "update"] == []
+    assert all(_row(db, e["id"])["organizer_ja"] is None for e in events)
+    counts = run.per_field["organizer"]
+    assert (counts.texts, counts.copied, counts.sent, counts.rows) == (0, 0, 0, 0)
+
+
+def test_an_organizer_without_hangul_is_copied_without_a_call() -> None:
+    db = _FakeSupabase()
+    event = _event(db, organizer="KOREC / DigiMan Team 3")
+    model = FakeModel()
+    run = _run(db, model)
+    assert model.calls == []
+    assert _row(db, event["id"])["organizer_ja"] == "KOREC / DigiMan Team 3"
+    counts = run.per_field["organizer"]
+    assert (counts.copied, counts.sent, counts.rows_written) == (1, 0, 1)
+
+
+@pytest.mark.parametrize(
+    ("source", "answer", "reason"),
+    [
+        ("마포구청", "麻浦区庁", None),
+        ("마포구청", "西大門区庁", "district"),  # another district
+        ("마포구청", "麻浦区庁（西大門区）", "district"),  # one added
+        ("광진구 문화재단", "光進区文化財団", "district"),  # not the table's name
+        ("종로구청", "鍾路区庁", None),
+        ("종로구청", "鐘路区庁", None),
+        ("서울문화재단", "ソウル文化財団", None),  # the source names none: not applied
+    ],
+)
+def test_check_answer_district_for_organizers(source: str, answer: str, reason: str | None) -> None:
+    assert check_answer(source, answer, field_name="organizer") == reason
+
+
+def test_a_wrong_district_leaves_the_organizer_empty_and_the_right_one_is_written() -> None:
+    db = _FakeSupabase()
+    wrong = _event(db, organizer="마포구청")
+    right = _event(db, organizer="광진구청")
+    answers = {"마포구청": "西大門区庁", "광진구청": "広津区庁"}
+    run = _run(
+        db,
+        FakeModel(
+            lambda items: {"items": [{"id": i["id"], "ja": answers[i["text"]]} for i in items]}
+        ),
+    )
+    assert _row(db, wrong["id"])["organizer_ja"] is None
+    assert _row(db, right["id"])["organizer_ja"] == "広津区庁"
+    counts = run.per_field["organizer"]
+    assert (counts.translated, counts.refused, counts.reasons["district"]) == (1, 1, 1)
+
+
+def test_an_organizer_answer_is_cut_to_255_characters() -> None:
+    assert translate_details.fit("organizer", "ア" * 300) == "ア" * 255
+    batch = [Unit(1, "organizer", "가" * 100, [1], (0, ""))]
+    parsed = parse_answer(json.dumps({"items": [{"id": 1, "ja": "ア" * 300}]}), batch)
+    assert parsed is not None and parsed.accepted == {1: "ア" * 255}
+
+    db = _FakeSupabase()
+    event = _event(db, organizer="가" * 100)
+    _run(db, FakeModel(lambda items: {"items": [{"id": items[0]["id"], "ja": "ア" * 300}]}))
+    assert _row(db, event["id"])["organizer_ja"] == "ア" * 255

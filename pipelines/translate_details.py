@@ -4,13 +4,14 @@
     [--limit N]          send at most N distinct texts to the model
     [--report PATH]      JSON with the counts per field (no event text in it)
 
-`address`, `hours`, `fee`, `how_to_join` and `description` are translated into their
-`_ja` column when the source text is not blank and the `_ja` is null or blank; a `_ja`
-that has a text is never overwritten. Each distinct (field, text) pair is translated
+`address`, `hours`, `fee`, `how_to_join`, `description` and `organizer` are translated
+into their `_ja` column when the source text is not blank and the `_ja` is null or blank;
+a `_ja` that has a text is never overwritten. An organizer of 기타 ("other", a
+placeholder) is left alone. Each distinct (field, text) pair is translated
 once and written to every event that has it. A text without Hangul is copied as it is,
 with no model call. An answer is checked against its source (`check_answer`: no Hangul,
-no digit run or URL the source lacks, an address keeps its Seoul district, a sane
-length); a refused one leaves the field null and the frontend shows the original. A
+no digit run or URL the source lacks, an address or organizer keeps its Seoul district, a
+sane length); a refused one leaves the field null and the frontend shows the original. A
 write happens only where the `_ja` is still empty and the source is unchanged. A
 failed call leaves its rows untouched; after `MAX_FAILURES` failed calls in a row the
 model is not called again. A second run fills what the first left.
@@ -37,15 +38,21 @@ from pipelines.tour_ingest import JA_GU_TO_GU
 
 logger = logging.getLogger(__name__)
 
-# Source column -> its Japanese column and that column's width (0001_initial_schema.sql).
-# None: TEXT, no width.
+# Source column -> its Japanese column and that column's width (0001_initial_schema.sql;
+# `organizer_ja` comes from a later migration). None: TEXT, no width.
 DETAIL_FIELDS: dict[str, tuple[str, int | None]] = {
     "address": ("address_ja", 500),
     "hours": ("hours_ja", 200),
     "fee": ("fee_ja", 150),
     "how_to_join": ("how_to_join_ja", None),
     "description": ("description_ja", None),
+    "organizer": ("organizer_ja", 255),
 }
+# Field -> source values (trimmed) that stand for "no value" and are never translated.
+# 기타 ("other") is what the feeds put where an event has no named organizer.
+PLACEHOLDERS: dict[str, frozenset[str]] = {"organizer": frozenset({"기타"})}
+# Fields whose text can name a Seoul district (마포구청), checked by `_districts_differ`.
+DISTRICT_FIELDS = frozenset({"address", "organizer"})
 EVENT_COLUMNS = ",".join(
     ["id", "start_date", "end_date"]
     + [column for name, (ja, _) in DETAIL_FIELDS.items() for column in (name, ja)]
@@ -110,6 +117,7 @@ _INSTRUCTIONS = (
     "this table: "
     + ", ".join(f"{gu}={ja}" for gu, ja in SEOUL_DISTRICTS_JA.items())
     + ". Write the same place name the same way in every item. "
+    "When the `field` is organizer the text is an organisation's name: translate it as a name. "
     'Answer with JSON only: {"items": [{"id": <same id>, "ja": "..."}]}'
 )
 
@@ -139,7 +147,7 @@ def _visible_length(text: str) -> int:
 
 
 def _districts_differ(source: str, answer: str) -> bool:
-    """True when the districts of an address answer are not those its source names.
+    """True when the districts of an address or organizer answer are not its source's.
 
     Every Seoul district the source names must appear under its Japanese name, and,
     when the source names at least one, the answer may name no other district.
@@ -159,9 +167,9 @@ def check_answer(source: str, answer: str, *, field_name: str = "") -> str | Non
     """Why `answer` cannot be the translation of `source`, or None when it can.
 
     Deterministic, in this order: no Hangul left; every digit run and every URL of the
-    answer occurs in the source (URLs compared without their scheme); for an address, the
-    Seoul districts are exactly those the source names (see `_districts_differ`); the
-    length is within the ratio bounds above.
+    answer occurs in the source (URLs compared without their scheme); for an address or an
+    organizer (`DISTRICT_FIELDS`), the Seoul districts are exactly those the source names
+    (see `_districts_differ`); the length is within the ratio bounds above.
     """
     if has_hangul(answer):
         return "hangul"
@@ -169,7 +177,7 @@ def check_answer(source: str, answer: str, *, field_name: str = "") -> str | Non
         return "digits"
     if any(url not in source for url in _urls(answer)):
         return "url"
-    if field_name == "address" and _districts_differ(source, answer):
+    if field_name in DISTRICT_FIELDS and _districts_differ(source, answer):
         return "district"
     size, length = _visible_length(source), _visible_length(answer)
     if not LENGTH_MIN_RATIO * size <= length <= LENGTH_MAX_RATIO * size + LENGTH_SLACK:
@@ -276,7 +284,10 @@ def _event_rank(event: Mapping[str, Any], moment: datetime) -> tuple[int, str]:
 def collect_units(
     events: Iterable[Mapping[str, Any]], *, now: datetime | None = None
 ) -> list[Unit]:
-    """The distinct (field, text) pairs missing Japanese, most urgent first."""
+    """The distinct (field, text) pairs missing Japanese, most urgent first.
+
+    A blank source and a field's placeholder (`PLACEHOLDERS`) are not texts.
+    """
     moment = now or now_kst()
     units: dict[tuple[str, str], Unit] = {}
     for event in events:
@@ -286,6 +297,8 @@ def collect_units(
             if _blank(source) or not _blank(event.get(ja_column)):
                 continue
             text = source.strip()
+            if text in PLACEHOLDERS.get(name, ()):
+                continue
             unit = units.get((name, text))
             if unit is None:
                 unit = units[(name, text)] = Unit(len(units) + 1, name, text, [], rank)
@@ -509,8 +522,8 @@ def _positive(value: str) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m pipelines.translate_details",
-        description="Translate the address, hours, fee, how-to-join and description of "
-        "events into their Japanese columns where those are empty.",
+        description="Translate the address, hours, fee, how-to-join, description and "
+        "organizer of events into their Japanese columns where those are empty.",
     )
     parser.add_argument("--dry-run", action="store_true", help="call the model, write nothing")
     parser.add_argument("--limit", type=_positive, metavar="N", help="at most N texts sent")
